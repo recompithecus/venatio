@@ -5,6 +5,7 @@
 #include <stdio.h>
 
 #include "cpu.h"
+#include "exitcode.h"
 #include "platform.h"
 
 #define LOG(...) fprintf(stderr, __VA_ARGS__)
@@ -33,6 +34,8 @@
 #define ALIAS_SIZE    0x28000000u
 #define STACK_BASE    0xD0000000u   // stack region (main thread stack, mapped thread stacks)
 #define STACK_SIZE    0x20000000u
+#define PLUGIN2_BASE  0xF0100000u   // Forge plugins that do not fit in PLUGIN_BASE..PLUGIN_END (unassigned above the stacks)
+#define PLUGIN2_END   0xF8100000u
 #define GUEST_SPACE   0x100000000ull
 
 // ---- loader.c
@@ -92,6 +95,11 @@ void hle_override(uint32_t guest_addr, HostFn fn, const char *name);
 bool fnhook_set(uint32_t addr, uint32_t detour);
 uint32_t fnhook_get(uint32_t addr);
 void fnhook_call_original(Cpu *c, uint32_t addr);
+// A host layer that always runs first at addr, in front of the hooks of mods and plugins made before or after it (they
+// see what it passes on, and what they change on the way back is not undone): fnhook_set_outer installs it, and it
+// continues with fnhook_call_next (the hook behind it, else the function). fnhook_get shows only the hooks behind it.
+bool fnhook_set_outer(uint32_t addr, uint32_t detour);
+void fnhook_call_next(Cpu *c, uint32_t addr);
 bool fnhook_add_trampoline(uint32_t at, uint32_t addr, bool original);  // false: the table is full
 bool fnhook_room(uint32_t addr, bool tramp);  // a hook at addr (with a trampoline) fits in the tables (1024 each)
 // A hook that writes over a function's first two words in guest memory (Forge's `ldr pc, [pc, #-4]; .word detour`)
@@ -100,6 +108,9 @@ bool fnhook_room(uint32_t addr, bool tramp);  // a hook at addr (with a trampoli
 // pc, if pc is one of them.
 void fnhook_keep_entry(uint32_t addr, uint32_t w0, uint32_t w1);
 bool fnhook_entry_word(uint32_t pc, uint32_t *w);
+// A mod's jump into its subsdk, where the loader moved the subsdk (runtime/mods.c): *w, the word at pc in memory (as
+// the mod wrote it), becomes the one that jumps to where the subsdk is. False: not one (*w as it was).
+bool mods_code_word(uint32_t pc, uint32_t *w);
 void rt_fatal_trace(void) __attribute__((noreturn));
 void crash_handler_install(void);
 
@@ -150,6 +161,7 @@ void guest_call(Cpu *c, uint32_t addr);   // call a guest function (saves / rest
 uint32_t guest_sym(const char *name);     // cached loader_find_symbol, fatal if missing
 uint32_t hle_alloc(uint32_t size);        // zeroed guest memory owned by the host (never freed): guest address
 extern const char *g_game_dir;            // folder holding exefs/ and romfs/
+extern const char *g_backup_dir;          // host folder for save backups, NULL: <g_save_dir>/backups (services/fs.c)
 extern const char *g_save_dir;            // host folder for save data (services/fs.c; MHGU_SAVE_DIR overrides)
 void rt_unwind_point(void);
 extern volatile int g_rt_unwind;

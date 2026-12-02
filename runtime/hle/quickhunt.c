@@ -57,7 +57,8 @@ void quickhunt_poll(void) {
     host_input_press("A", 8);
 }
 
-// (debug) MHGU_FORCE_EVENT=<index>: the next call of the quest-event lookup (0x34cad8) answers with that entry of the
+// (debug) MHGU_FORCE_EVENT=<index>: the first call of the quest-event lookup (0x34cad8) in the entry's own area answers
+// with that entry of the
 // event manager's table (0x17a06fc: 0x6b entries of 12 bytes: u8 type (1 quest demo, 2 stage, 5 movie), u8 event or
 // stage-event number, u8 stage, u8 town/area, u32, u32 quest). The lookup runs where a quest's demo can start (e.g.
 // quest 713's post-clear Valstrax demo, entry 105 = event082), and only then: not on arrival in a town.
@@ -65,8 +66,9 @@ void quickhunt_poll(void) {
 static int g_force_event = -1;
 static void quest_event(Cpu *c) {
     uint32_t mgr = c->r[0];
-    if (g_force_event >= 0) {
-        uint32_t e = 0x17a06fcu + 12u * (uint32_t)g_force_event;
+    // (only in the entry's own area, as the game's lookup: the area at +0x49 of *0x1a8ca48, +0x4a when r1 is 1)
+    uint32_t e = 0x17a06fcu + 12u * (uint32_t)(g_force_event < 0 ? 0 : g_force_event), sa = LD32(0x1a8ca48u);
+    if (g_force_event >= 0 && sa && LD8(sa + (c->r[1] == 1 ? 0x4au : 0x49u)) == LD8(e + 3)) {
         ST32(mgr + 0x28, (uint32_t)g_force_event);
         ST8(mgr + 0x24, LD8(e));
         LOG("[quickhunt] forced event table entry %d (type %u, event %03u)\n", g_force_event, LD8(e), LD8(e + 1));
@@ -75,6 +77,22 @@ static void quest_event(Cpu *c) {
         return;
     }
     fnhook_call_original(c, FN_QUEST_EVENT);
+}
+
+// (debug) MHGU_START_AREA=<n>: every hunt starts in area n of its map instead of the camp (or the area high rank's
+// random start picked), e.g. MHGU_QUICKHUNT=204 MHGU_START_AREA=8 for Arctic Ridge area 8. What it changes is the
+// random start's own choice: the town's move 0x8bdfd0 (r0 the town area, +0xcc its kind: 2 departing on a quest)
+// copies town +0xc9 (the start area) to sGameControl +0x49, the area the hunt's first area load goes to. The hunter
+// arrives as on a random start (at the area's entrance). An area the map doesn't have is not checked.
+#define FN_TOWN_MOVE 0x8bdfd0u
+static int g_start_area = -1;
+static void town_move(Cpu *c) {
+    uint32_t t = c->r[0];
+    if (LD32(t + 0xcc) == 2) {
+        LOG("[quickhunt] departing: start area %u, now %d\n", LD8(t + 0xc9), g_start_area);
+        ST8(t + 0xc9, (uint32_t)g_start_area);
+    }
+    fnhook_call_original(c, FN_TOWN_MOVE);
 }
 
 // (debug) MHGU_KILL_AFTER=<s>: that long after the first quest update (sQuest 0x59f8b8), the first large monster is put
@@ -121,6 +139,12 @@ void quickhunt_init(void) {
     if (fe && *fe) {
         g_force_event = atoi(fe);
         fnhook_set(FN_QUEST_EVENT, hle_register("quickhunt:quest_event", quest_event));
+    }
+    const char *sa = getenv("MHGU_START_AREA");
+    if (sa && *sa) {
+        g_start_area = atoi(sa) & 0xff;
+        fnhook_set(FN_TOWN_MOVE, hle_register("quickhunt:town_move", town_move));
+        LOG("[quickhunt] hunts start in area %d\n", g_start_area);
     }
     const char *e = getenv("MHGU_QUICKHUNT");
     if (!e || !*e) return;

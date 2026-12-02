@@ -10,6 +10,13 @@
 
 #include "../platform.h"
 
+// ---- dedicated GPU on hybrid laptops
+// NVIDIA Optimus and AMD switchable-graphics drivers read these from the exe at start: without them an unknown exe is
+// put on the integrated GPU, and Optimus can leave the NVIDIA GPU out of the Vulkan device list entirely, so neither
+// pick_device's discrete-first rule nor Windows' Graphics settings get to choose it. (MHGU_GPU still picks any listed one.)
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+__declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
+
 // ---- guest address space
 // The 4 GB window is reserved up front; pages are committed on their first touch by the exception handler below
 // (64 KB at a time), so only memory the game uses is backed.
@@ -71,6 +78,8 @@ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, u
     if (n >= (ULONG_PTR)max) ResetWriteWatch((void *)(uintptr_t)addr, (SIZE_T)size);  // (more than fit: caller takes all)
     return (int)n;
 }
+const char *plat_write_watch_mode(void) { return g_write_watch ? "GetWriteWatch" : "none"; }
+uint64_t plat_write_watch_faults(void) { return 0; }
 
 bool plat_committed(uint64_t addr, uint64_t *end) {
     MEMORY_BASIC_INFORMATION mi;
@@ -135,6 +144,14 @@ bool plat_wait_process(unsigned long pid) {
     DWORD result = WaitForSingleObject(process, 30000);
     CloseHandle(process);
     return result == WAIT_OBJECT_0;
+}
+
+bool plat_lock_file(const char *path) {
+    // (no sharing: a second open fails until this process ends and the system closes the handle; Wine keeps share
+    // modes across processes too)
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) return true;
+    return GetLastError() != ERROR_SHARING_VIOLATION;
 }
 
 bool plat_exe_path(char *buf, size_t size) {
@@ -210,6 +227,19 @@ bool plat_use_folder(const char *utf8, char *buf, size_t size) {
     return len > 0 && !lossy;
 }
 
+const char *plat_utf8_path(const char *path, char *buf, size_t size) {
+    wchar_t w[1024];
+    int n = MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, path, -1, w, 1024);
+    if (!n || !WideCharToMultiByte(CP_UTF8, 0, w, -1, buf, (int)size, NULL, NULL)) snprintf(buf, size, "%s", path);
+    return buf;
+}
+
+bool plat_plain_entry(const char *path, bool dir) {
+    DWORD a = GetFileAttributesA(path);  // (a symlink or junction is a reparse point; GetFileAttributes doesn't follow it)
+    if (a == INVALID_FILE_ATTRIBUTES || (a & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    return dir ? (a & FILE_ATTRIBUTE_DIRECTORY) != 0 : !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
+}
+
 static int count_files(const char *dir, int depth) {
     char pat[MAX_PATH * 2];
     if (depth > 32 || snprintf(pat, sizeof pat, "%s\\*", dir) >= (int)sizeof pat) return 0;
@@ -234,6 +264,8 @@ void plat_fatal_notice(void) {
     if (g_own_log)
         plat_error_box("The game stopped because of an error. The details are in log.txt, next to mhgurecomp.exe.");
 }
+
+void plat_x11_display(void *display) { (void)display; }  // (no X11 here)
 
 // ---- diagnostics
 const char *plat_symbol(uint64_t pc, uint64_t *offset) {
@@ -312,3 +344,5 @@ static ssize_t prw(int fd, void *buf, size_t n, off_t off, bool write) {
 }
 ssize_t pread(int fd, void *buf, size_t n, off_t off) { return prw(fd, buf, n, off, false); }
 ssize_t pwrite(int fd, const void *buf, size_t n, off_t off) { return prw(fd, (void *)buf, n, off, true); }
+// (GetWriteWatch sees the OS's own writes too: guest memory takes file reads directly)
+int64_t plat_pread_guest(int fd, void *dst, uint64_t n, int64_t off) { return pread(fd, dst, (size_t)n, (off_t)off); }

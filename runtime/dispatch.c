@@ -10,6 +10,7 @@
 #include "hle.h"
 #include "interp.h"
 #include "kernel.h"
+#include "mods.h"
 
 typedef struct { const uint32_t *addrs; const GuestFn *fns; uint32_t count, lo, hi; } FnTable;
 static FnTable tables[2];
@@ -209,7 +210,7 @@ bool fnhook_entry_word(uint32_t pc, uint32_t *w) {
 // ---- function hooks (rt.h)
 uint8_t g_fnhook[HLE_BASE >> 5];
 #define MAX_HOOKS 1024
-static struct { uint32_t addr, detour; } hooks[MAX_HOOKS];
+static struct { uint32_t addr, detour, outer; } hooks[MAX_HOOKS];  // outer: a host layer that runs before any other hook (fnhook_set_outer)
 static struct { uint32_t at, addr; bool original; } tramps[MAX_HOOKS];
 static int nhooks, ntramps;
 static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -234,10 +235,39 @@ bool fnhook_set(uint32_t addr, uint32_t detour) {
     }
     __atomic_store_n(&hooks[i].detour, detour, __ATOMIC_RELEASE);
     uint8_t bit = (uint8_t)(1u << ((addr >> 2) & 7));
-    if (detour) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
+    if (detour || hooks[i].outer) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
     else __atomic_fetch_and(&g_fnhook[addr >> 5], (uint8_t)~bit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&hook_lock);
     interp_code_changed();  // (code_word reads the bit)
+    return true;
+}
+
+// A host layer in front of every other hook at addr, whenever those are made (before or after it): the call reaches it
+// first, and its fnhook_call_next goes on to the hooks of mods and plugins (the nearest first), then the function. fnhook_get
+// and the plugins' trampolines see only those hooks, so a mod's hook and its original work as if the layer were not there.
+bool fnhook_set_outer(uint32_t addr, uint32_t detour) {
+    if (addr >= HLE_BASE || !dispatch_lookup(addr)) {
+        LOG("[hook] %08x is not the start of a recompiled function: not hooked\n", addr);
+        return false;
+    }
+    pthread_mutex_lock(&hook_lock);
+    int i = 0;
+    while (i < nhooks && hooks[i].addr != addr) i++;
+    if (i == nhooks) {
+        if (nhooks == MAX_HOOKS) {
+            pthread_mutex_unlock(&hook_lock);
+            LOG("[hook] too many function hooks (%d): %08x is not hooked\n", MAX_HOOKS, addr);
+            return false;
+        }
+        hooks[i].addr = addr;
+        __atomic_store_n(&nhooks, nhooks + 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&hooks[i].outer, detour, __ATOMIC_RELEASE);
+    uint8_t bit = (uint8_t)(1u << ((addr >> 2) & 7));
+    if (detour || hooks[i].detour) __atomic_fetch_or(&g_fnhook[addr >> 5], bit, __ATOMIC_RELEASE);
+    else __atomic_fetch_and(&g_fnhook[addr >> 5], (uint8_t)~bit, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&hook_lock);
+    interp_code_changed();
     return true;
 }
 
@@ -248,16 +278,35 @@ uint32_t fnhook_get(uint32_t addr) {
     return 0;
 }
 
+static uint32_t fnhook_outer(uint32_t addr) {
+    int n = __atomic_load_n(&nhooks, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < n; i++)
+        if (hooks[i].addr == addr) return __atomic_load_n(&hooks[i].outer, __ATOMIC_ACQUIRE);
+    return 0;
+}
+
 int fnhook_enter(Cpu *c, uint32_t addr) {
     if (t_hook_bypass == addr) {
         t_hook_bypass = 0;
         return 0;
     }
-    uint32_t detour = fnhook_get(addr);
+    uint32_t detour = fnhook_outer(addr);
+    if (!detour) detour = fnhook_get(addr);
     if (!detour) return 0;
     c->pc = detour;  // (in the function's place: the detour returns to the function's caller)
     rt_dispatch(c);
     return 1;
+}
+
+// From an outer layer: on to the hook behind it (a mod's), or the function itself when there is none
+void fnhook_call_next(Cpu *c, uint32_t addr) {
+    uint32_t next = fnhook_get(addr);
+    if (!next) {
+        fnhook_call_original(c, addr);
+        return;
+    }
+    c->pc = next;
+    rt_dispatch(c);
 }
 
 void fnhook_call_original(Cpu *c, uint32_t addr) {
@@ -337,14 +386,24 @@ static GuestFn dispatch_slow(Cpu *c) {
     }
     for (int i = 0; i < override_count; i++)
         if (overrides[i].addr == pc) return overrides[i].fn;
-    if (pc & 1) FATAL("jump to Thumb code at %x (lr=%x)\n", pc, c->r[14]);
+    // (a jump to where no code is: the code that jumped there, by the return address it left, is blamed; one in the
+    // game's own code or nowhere known: the port's, a function the recompilation missed)
+    if (pc & 1) {
+        int who = rt_blame_guest(c->r[14], EXIT_CRASH_RECOMP);
+        rt_blame(who == EXIT_CRASH_GAME ? EXIT_CRASH_RECOMP : who);
+        FATAL("jump to Thumb code at %x (lr=%x)\n", pc, c->r[14]);
+    }
     GuestFn f = dispatch_lookup(pc);
     if (!f && interp_owns(pc)) f = interp_entry;
     if (!f && pc >= FORGE_TRAMP && pc < FORGE_STUBS) f = trampoline;
     if (!f) {
         uint32_t off;
         const char *s = loader_symbol_at(c->r[14], &off);
-        FATAL("no function at %x (lr=%x %s+%x)\n", pc, c->r[14], s ? s : "?", off);
+        char note[400];
+        bool mod = mods_jump_note(pc, note, sizeof note);
+        int who = rt_blame_guest(c->r[14], EXIT_CRASH_RECOMP);
+        rt_blame(mod ? EXIT_CRASH_SUBSDK : who == EXIT_CRASH_GAME ? EXIT_CRASH_RECOMP : who);
+        FATAL("no function at %x (lr=%x %s+%x)%s%s\n", pc, c->r[14], s ? s : "?", off, mod ? "\n  " : "", mod ? note : "");
     }
     unsigned h = (pc >> 2) & (DCACHE - 1);
     dcache[h].addr = pc;
@@ -373,15 +432,14 @@ static int cmp_host(const void *a, const void *b) {
     uint64_t x = ((const uint64_t *)a)[0], y = ((const uint64_t *)b)[0];
     return x < y ? -1 : x > y;
 }
-const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
+static uint32_t host_fn_lookup(uint64_t pc, uint64_t *offset) {
     static uint64_t (*byhost)[2];
     static uint64_t n;
-    static __thread char name[32];
-    if (!tables[0].count) return NULL;
+    if (!tables[0].count) return 0;
     if (!byhost) {
         uint64_t total = tables[0].count + tables[1].count, k = 0;
         uint64_t (*v)[2] = malloc(total * sizeof *v);
-        if (!v) return NULL;
+        if (!v) return 0;
         for (int t = 0; t < 2; t++)
             for (uint32_t i = 0; i < tables[t].count; i++) {
                 v[k][0] = (uint64_t)(uintptr_t)tables[t].fns[i];
@@ -397,9 +455,16 @@ const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
         if (byhost[mid][0] <= pc) lo = mid + 1;
         else hi = mid;
     }
-    if (!lo || pc - byhost[lo - 1][0] > 0x100000) return NULL;
-    snprintf(name, sizeof name, "f_%llx", (unsigned long long)byhost[lo - 1][1]);
+    if (!lo || pc - byhost[lo - 1][0] > 0x100000) return 0;
     if (offset) *offset = pc - byhost[lo - 1][0];
+    return (uint32_t)byhost[lo - 1][1];
+}
+uint32_t rt_host_fn_addr(uint64_t pc) { return host_fn_lookup(pc, NULL); }  // (0: none)
+const char *rt_host_fn_name(uint64_t pc, uint64_t *offset) {
+    static __thread char name[32];
+    uint32_t a = host_fn_lookup(pc, offset);
+    if (!a) return NULL;
+    snprintf(name, sizeof name, "f_%x", a);
     return name;
 }
 
@@ -415,37 +480,46 @@ void rt_fatal_trace(void) {
             fprintf(stderr, "  r%-2d %08x  r%-2d %08x  r%-2d %08x  r%-2d %08x\n", i, c->r[i], i + 1, c->r[i + 1], i + 2,
                     c->r[i + 2], i + 3, c->r[i + 3]);
     }
+    // The exit code says whose code it was (exitcode.h); _exit, as abort() did: no exit handlers after a crash
+    int code = rt_blamed() ? rt_blamed() : EXIT_CRASH_RECOMP;
+    fprintf(stderr, "[exit] code %d (%s)\n", code, rt_exit_meaning(code));
     fflush(stderr);
     plat_fatal_notice();
-    signal(SIGABRT, SIG_DFL);
-    abort();
+    _exit(code);
 }
 
 void rt_udf(Cpu *c, uint32_t pc) {
     (void)c;
+    rt_blame(rt_blame_guest(pc, EXIT_CRASH_RECOMP));
     FATAL("undefined instruction / trap at %x\n", pc);
 }
 
 void rt_thumb(Cpu *c, uint32_t pc) {
     (void)c;
+    rt_blame(rt_blame_guest(pc, EXIT_CRASH_RECOMP));
     FATAL("BLX to Thumb code at %x\n", pc);
 }
 
 void rt_bkpt(Cpu *c, uint32_t imm, uint32_t pc) {
     (void)c;
+    rt_blame(rt_blame_guest(pc, EXIT_CRASH_RECOMP));
     FATAL("bkpt #%u at %x\n", imm, pc);
 }
 
 void rt_fault_report(const char *what, uint64_t fa, uint64_t pc, uint64_t lr) {
     uint64_t po = 0, lo = 0;
-    const char *ps = rt_host_fn_name(pc, &po), *ls = rt_host_fn_name(lr, &lo);
+    char pbuf[300];  // (both lookups return the same thread-local buffer: the pc's name is kept before the lr's)
+    const char *ps = rt_host_fn_name(pc, &po);
     if (!ps) ps = plat_symbol(pc, &po);
+    if (ps) ps = strcpy(pbuf, ps[0] && strlen(ps) < sizeof pbuf ? ps : "?");
+    const char *ls = rt_host_fn_name(lr, &lo);
     if (!ls) ls = plat_symbol(lr, &lo);
     fprintf(stderr, "\n*** %s accessing %#llx", what, (unsigned long long)fa);
     if (fa >= GUEST_BASE && fa < GUEST_BASE + GUEST_SPACE) fprintf(stderr, " (guest %08llx)", (unsigned long long)(fa - GUEST_BASE));
     fprintf(stderr, "\n    host pc %llx (%s+%llx)\n    host lr %llx (%s)\n", (unsigned long long)pc, ps ? ps : "?",
             (unsigned long long)po, (unsigned long long)lr, ls ? ls : "?");
     engine_modules_report();
+    rt_blame(rt_blame_host(pc));
     rt_fatal_trace();
 }
 

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/images/logo.webp" alt="GU Recomp" width="481"></p>
 
-<p align="center"><b>English</b> · <a href="README.es.md">Español</a></p>
+<p align="center"><b>English</b> · <a href="README.es.md">Español</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ko.md">한국어</a></p>
 
 <p align="center">
   <a href="https://github.com/morerokk/MHGURecomp/releases/latest"><img src="https://img.shields.io/github/v/release/morerokk/MHGURecomp?style=flat-square&label=release&labelColor=1d1e22&color=c58a2e" alt="Latest release"></a>
@@ -43,11 +43,13 @@ graphics API are reimplemented on Windows, Linux and Android, with Vulkan for re
 | **Graphics** | Resolution, render resolution (supersampling), MSAA, FXAA, FSR 3.1 upscaling, HDR output, VSync, longer draw distance |
 | **Screens** | Any widescreen aspect ratio (16:10, 16:9 or anything wider), with HUD adjustment options for ultrawide |
 | **Frame rate** | Framerates anywhere between 30-240 fps, with fixes for bugs that GU normally has on emulators at high frame rates |
-| **Controls** | Almost any controller is supported (SDL), as well as keyboard+mouse |
+| **Controls** | Almost any controller is supported (SDL), as well as native keyboard+mouse support. |
 | **Multiplayer** | Online play through the "Local Wireless" feature. Comes preloaded with an online server, but you can also host your own or directly connect to friends by forwarding port 39500. |
-| **Multiplayer options** | Small monsters are synced between players, monster HP optionally scaled by player count, Village quests playable in Multiplayer Hubs, Urgent Quest credit for everyone |
+| **Multiplayer options** | Small monsters are synced between players, monster HP optionally scaled by player count, Village quests playable in Multiplayer Hubs, Urgent and Deviant Quest credit for everyone |
 | **Quality of life** | Fast-forward unskippable cutscenes with A, an in-game PC settings menu (F1 or `Plus`+`Minus`), Discord Rich Presence |
-| **Mods and cheats** | Drop-in `mods` folder with load order and conflict checks. Natively supports Forge plugins ([Mods](#mods)), and Ryujinx / Atmosphère cheat files ([Cheats](#cheats)) |
+| **Lag compensation** | Networking fixes and improved netcode, similar to newer-gen Monster Hunter games. |
+| **Mods** | Almost all mods that work on emulators also work here. Natively supports Forge plugins ([Mods](#mods)), too! |
+| **Cheat codes** | Almost all emulator cheat codes work here, too. See ([Cheats](#cheats)). |
 
 **For AMD FSR 4 support, use this module: https://github.com/Huss3A/mhgurecomp-fsr4-module**
 
@@ -60,7 +62,7 @@ graphics API are reimplemented on Windows, Linux and Android, with Vulkan for re
     - SteamOS 3.7
     - Arch
     - Fedora 40
-- CPU: Any CPU from 2014 or newer (needs AVX2 support)
+- CPU: Any CPU from 2009 or newer (needs SSE4.2 support: Intel Core i3/i5/i7 1st generation or newer, AMD FX or Ryzen or newer)
 - GPU: Any GPU from 2016 or newer (needs Vulkan 1.2 support), and at least 1GB of VRAM
 - RAM: 4GB
 - Android (experimental): a 64-bit ARM device with Android 10+, Vulkan 1.1 and a controller. See [Android](#android).
@@ -107,6 +109,8 @@ Releases may come out pretty often. To update automatically, start `mhgurecomp-u
 
 - The updater always checks against the latest release on GitHub. Sometimes pre-releases might be available, these won't be offered by the auto-updater since they might be broken.
 - Only the recomp files are replaced on update, all other folders (including `data` and `mods` and such) are kept.
+- When an update is found (with `Updates = Ask`, the default), choose **Update & launch** to start the game right after, or **Update only** to just install it: the updater then shows "Updated to …" with a **Close** button instead of starting the game. **Not now** starts the game without updating.
+- To never start the game from the updater, add `--update-no-launch` to its shortcut. It then closes by itself once the update is installed.
 - You can change the auto-updater behavior in the settings.
 - If you run into any issues, `updater.log` has more information.
 
@@ -218,8 +222,8 @@ There is no Restart in the menu on Android (the app can't start itself again): u
 contents of `%APPDATA%\MHGURecomp\save\save_0\` (Linux: `~/.local/share/MHGURecomp/save/save_0/`). From a Switch,
 use the same files you'd use on PC. Copy `save/save_0/` back to your PC now and then as a backup.
 
-Public internet hubs on Android are shared with other Android players only. To play with friends on PC, all enter the
-same matchmaking key (settings menu, Multiplayer).
+Public internet hubs on Android are shared with PC players on the default hub server. A matchmaking key (settings
+menu, Network tab) still keeps a group of friends to itself.
 
 To update, install the newer APK over the old one: your game files, saves and settings stay. **Don't uninstall it
 first.** Uninstalling deletes the whole `files` folder, game files and saves included. Android may offer to keep the
@@ -248,7 +252,7 @@ You can change them in the Settings menu (F1), Controls, Keybinds. You can bind 
 
 Escape, Insert, F1 and F7 to F12 cannot be bound, as they are reserved by the recomp.
 
-Sometimes the game might ask for keyboard input, such as naming your hunter or renaming item sets. Use the keyboard to enter text, `ENTER` to confirm, or `ESC` to cancel. You can use the `/` key to free-chat in multiplayer lobbies.
+Sometimes the game might ask for keyboard input, such as naming your hunter or renaming item sets. Use the keyboard to enter text, `ENTER` to confirm, or `ESC` to cancel. You can use the `/` key to free-chat in multiplayer lobbies. In an online Hub or Hunters' Pub, the button prompts at the bottom right show that key as **Chat** (a keyboard key, also when playing on a controller), and the game's own ZR prompt for the shoutouts and the chat history is called **Chat Log**.
 
 Other useful keybinds:
 
@@ -256,6 +260,9 @@ Other useful keybinds:
 - Alt+Enter or F11: switches between windowed and full screen
 - F7: Cycle MSAA
 - F12: screenshot
+- Pause: pauses the game, with **PAUSED** over the dimmed picture; Pause, `ESC` or `ENTER` resumes it. Offline only:
+  it does nothing in a Hub, with Hunter Search on, or while the game saves. Its key is **Pause/Suspend** in Controls,
+  Keybinds (`[Controls] PauseKey`)
 
 ## Settings
 
@@ -271,11 +278,15 @@ Every setting is also in `mhgurecomp.ini`, with a comment above each one that ex
 - `[Display]`: `Mode` (Borderless / Fullscreen / Windowed), `Resolution`, `RenderResolution` (the 3D resolution),
   `AspectRatio` (Auto follows the window: 16:10 and anything wider fill it, narrower gets 16:10 with bars), `FOV`
   (1.0 = the game's), `UIAnchor` (Center keeps the HUD in the middle 16:9 on an ultrawide screen, Edges spreads it
-  to the sides)
+  to the sides). The window opens where it was when the game last closed, at that size (until `Resolution` changes) and on
+  the same monitor (full screen too), windowed or full screen as it was left with F11 / Alt+Enter (until `Mode`
+  changes),
+  kept in `window.txt` beside `mhgurecomp.ini` (not on Wayland, where programs can't place their windows)
 - `[Anti-aliasing]`: `MSAA` (Off / 2x / 4x / 8x), `FXAA` (On / Off), `FXAAMode` (Original / 3_11: FXAA 3.11 in
   place of GU's FXAA, sharper textures; default Original)
-- `[Upscaler]`: `FSR` (Off / On, default Off), `FSRQuality` (NativeAA / Quality / Balanced / Performance /
-  UltraPerformance), `Sharpness`. FSR replaces MSAA and FXAA while it is on. Details: `docs/FSR-PORT.md`
+- `[Upscaler]`: `FSR` (Off / On, default Off), `Method` (FSR3 / SGSR2, default FSR3), `FSRQuality` (NativeAA /
+  Quality / Balanced / Performance / UltraPerformance), `Sharpness`. The upscaler replaces MSAA and FXAA while it
+  is on. SGSR 2 is Qualcomm's mobile upscaler for Adreno GPUs. Details: `docs/FSR-PORT.md`, `docs/SGSR2-PORT.md`
 - `[Graphics]`: `DrawDistance` (how far away people in the villages and the Hubs are still drawn: 1 = the game's,
   2 = twice as far, 0.5 = half, 0 = no limit; up to 10)
 - `[HDR]`: `HDR` (Off / On, default Off: native HDR10 or scRGB output on an HDR display, a port of the RenoDX HDR mod
@@ -299,21 +310,32 @@ Every setting is also in `mhgurecomp.ini`, with a comment above each one that ex
 - `[Mouse]`: `MouseSensitivity` (1 = default, 0.1 to 10)
 - `[Multiplayer]`: `Port`, `Join` (addresses of hosts outside your LAN), `Server` (hub server for internet hubs:
   empty = the default, `Off` = none, or `host[:port]`), `Key` (matchmaking key: only players with the same key see
-  each other's hubs; empty = public, on Android public among Android players only), `SyncSmallMonsters`,
+  each other's hubs; empty = public), `SyncSmallMonsters`,
   `ShareUrgentCredit` (default On: an Urgent quest someone else posted counts for you too when you clear it, if you
-  have unlocked it yourself)
+  have unlocked it yourself), `ShareDeviantCredit` (default On: the same for Deviant / Special Permit quests, so the
+  next level unlocks for you too)
 - `[Monster HP]`: factors on monster HP and part HP (flinches, breaks, severs) for 1 to 4 hunters in Hub quests, and per-quest exceptions (default: all 1, the
-  original game)
-- `[Village Quests]`: `VillageQuestsInHub` (default On), `HubHP` (default 2.0: Village quests posted in the Hub
+  original game). The F1 menu's Rebalanced button sets 0.74, 1, 1.26, 1.48: Monster Hunter Rise's 1, 1.35, 1.7, 2 with
+  2 hunters as the game's own HP. In a hub, the values of the player who created it are used
+- `[Village Quests]`: `VillageQuestsInHub` (default On), `HubHP` (default 1.5: Village quests posted in the Hub
   multiply their monsters' HP and part HP by this first, then by the `[Monster HP]` factor)
+- `[Quest Rewards]`: `HoldASend` (default On: at the end of a quest, hold A on the Reward Box's Send to the Item Box
+  screen to send the items to the box one after another)
 - `[Discord]`: `RichPresence` (default On: your Discord profile shows where you are, the monsters you're hunting
   and the map, how many are in your hub or quest; Discord must be running on the same computer), `ShowHunter`
   (default On: your hunter's name, HR and weapon type too)
 - `[Bonus Content]`: `BonusContent` (default On), see below
 - `[Audio]`: `Volume` (0 to 100: the whole game), `MuteInBackground` (On / Off, default Off: no sound while the
-  game's window is in the background)
+  game's window is in the background), `Output` (Stereo, the default / 5.1: the game mixes its sound in 5.1 as on the
+  Switch's surround output; 5.1 plays it on a surround system, Stereo folds it down to two channels; applies on Save),
+  `Device` (Default, the default: the system's default device, followed when it changes while the game runs / a
+  device's name as the settings menu lists it: always that device, silent while it's unplugged; applies on Save)
 - `[Application]`: `ConfirmExit` (ask before the window closes), and the settings menu's `Language` (English /
-  Spanish), `ButtonIcons` (Xbox / Switch / PlayStation), `Theme` (Hunter, the default / Gold / Blue: the settings menu's colours) and
+  Spanish / 中文, Simplified Chinese / 한국어, Korean; a new player gets the system's language when it is one of these,
+  else English, and a saved Language always stays. The Chinese and Korean glyphs come from `mhgurecomp-cjk.otf`
+  beside the program, else from the system's fonts (Android: Noto Sans CJK); a mod can bring its
+  own as romfs `nativeNX/forge/fonts/MHGU-CJK.ttf`), `ButtonIcons` (Xbox / Switch /
+  PlayStation), `Theme` (Hunter, the default / Gold / Blue: the settings menu's colours) and
   `MenuScale` (50 to 200 percent), and `Updates` (Ask / Auto / Off: what `mhgurecomp-updater` does, see "Staying up
   to date"). With the mouse, drag the top of the settings menu (its tabs) to move it, and the grip at its bottom right
   corner to size it; Menu Options > Attach menu puts it back in place.
@@ -334,12 +356,23 @@ You can also play multiplayer without an LDN server if you want to play with you
 
 Choose the "Local Wireless" multiplayer options, as this port pretends to be a local nearby Switch with a wireless connection. The online options are unavailable and are unnecessary.
 
+### Session codes and friends
+
+These need a hub server that knows them (the default one does). In the F1 menu, Friends page:
+
+- **Session code**: every hub you host gets a code like `ABCD-EFGH`. Share it, and others enter it in **Join by code**: the hub then comes first in Join Hub, with or without your matchmaking key. Confirm on the row copies the code.
+- **Friends**: in a hub, the other hunters are listed there: Confirm on one sends them a **friend request**, which they accept or reject on the same page (a notice tells them). You can also give your **friend code** (`ABCD-EFGH-JKMN-PQRS`) to anyone and add theirs with **Add a friend**. Once you've both added each other, you see whether they're online or in a hub, Confirm on a friend in a hub joins it the way a code does, and the game itself counts them as friends: a hub's passcode for "everyone but friends" lets them in. Notices can tell you when a friend opens a hub (**Friend hub notices**) or comes online (**Friend online notices**); both are off by default.
+- **Friend requests** (On by default): a request you reject stays rejected until you restart the game, unless you add that player yourself. Turn it off to get no requests at all; your friend code is then not shared in hubs either, and you can still add others by code.
+- **Remove friends**: a friend you remove is kept in a removed list (in `friends.txt`), so their requests don't come back until you add them again yourself, and their game drops you from its list too (with an up-to-date hub server).
+- **Discord**: with Rich Presence on, friends on Discord can use "Join" on your profile while you're in a hub with room left.
+- Your friend code and friends list are kept in the save folder (`friends-id.bin`, `friends.txt`), not in `mhgurecomp.ini`, so sharing your settings never shares them. Keep `friends-id.bin` when you move your saves to keep your friend code.
+
 ### Crossplay with emulators (experimental)
 
 You can also play with people on Ryujinx / Ryubing, and on suyu, yuzu, Eden, Citron and the other forks that kept their multiplayer rooms. This is still experimental: it has been tested against the emulators' server software, but not yet in real hunts with real emulator players. Please [open an issue](https://github.com/morerokk/MHGURecomp/issues/new/choose) with your `log.txt` if something goes wrong.
 
 Some things to know first:
-- Crossplay is set up in `mhgurecomp.ini`, under `[Multiplayer]`, not in the F1 menu. If your .ini is from an older version and doesn't have the settings below yet, just add them.
+- Crossplay is set up in the F1 menu, on the Network page under Emulator Crossplay, or in `mhgurecomp.ini` under `[Multiplayer]` (the settings below). Changes take effect after a restart.
 - Everyone needs game version 1.4.0, the emulator players too.
 - This port's extras (small monster sync, HP scaling) are off in a hub with emulator players: only players on this port understand them.
 
@@ -429,6 +462,9 @@ mods or Forge plugins, and **they run with the same rights as the game, so only 
 you ask for it: put the module's folder in `engine_modules\` and add its folder name on a line of its own in
 `engine_modules\enabled.txt`. `log.txt` lists what was loaded. Details for module authors: [docs/ENGINE-MODULES.md](docs/ENGINE-MODULES.md).
 
+Launchers and mod managers can tell from the game's exit code whether it closed normally or crashed, and whether the crash
+was in the game, the port, a Forge plugin, a subsdk mod or an engine module: [docs/EXIT-CODES.md](docs/EXIT-CODES.md).
+
 ## Cheats
 
 You can configure cheats in the F1 menu. You can also manually configure them by putting .txt files in the `cheats/` subfolder.
@@ -461,13 +497,15 @@ The build recompiles the game code from your own copy of the game. Nothing in th
    ```bash
    pacman -S --needed make git diffutils \
      mingw-w64-ucrt-x86_64-clang mingw-w64-ucrt-x86_64-lld mingw-w64-ucrt-x86_64-pkgconf \
-     mingw-w64-ucrt-x86_64-sdl3 mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-nasm \
-     mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
+     mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-libusb mingw-w64-ucrt-x86_64-shaderc \
+     mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-headers mingw-w64-ucrt-x86_64-vulkan-loader \
      mingw-w64-ucrt-x86_64-vulkan-memory-allocator
    ```
 
    FFmpeg (for the game's movies) isn't installed: the first build downloads its source and builds the small part the
-   movies need into the executable (see "FFmpeg" below).
+   movies need into the executable (see "FFmpeg" below). SDL3 isn't either: the first build downloads SDL's release
+   and builds `SDL3.dll` with libusb, which MSYS2's SDL3 package lacks and the Switch 2 controllers need (`SDL3=system`
+   uses MSYS2's package instead).
 
 3. Install [Python](https://www.python.org/) 3.10 or newer for Windows. Then, in a Command Prompt in the repository
    folder, make the tools' virtual environment (the Makefile uses `tools\venv` when it exists):
@@ -507,9 +545,11 @@ Useful targets and options:
 
 - `make test-lift`: checks the recompiler against the Unicorn CPU emulator on thousands of the game's instructions.
 - `make clean`: removes the compiled files (`obj\` and the program files in `build\`). It keeps `build\data`.
-- `GENARCH=-march=x86-64-v2`: compiles the game code without AVX2, for older CPUs. Untested.
+- `GENARCH=-march=x86-64-v3`: compiles the game code with AVX2 + FMA (Haswell or newer) instead of the default
+  SSE4.2 (`-march=x86-64-v2`). Not measurably faster in tests so far.
 - `FFMPEG=system`: links the system's FFmpeg libraries instead of building them (see below).
-- Linux: `SDL3=system`, `SHADERC=system`: link the system's SDL3 / shaderc instead of building them (see Linux).
+- `SDL3=system`: links the system's SDL3 (Windows: MSYS2's, without the Switch 2 controllers) instead of building it.
+- Linux: `SHADERC=system`: links the system's shaderc instead of building it (see Linux).
 
 ### FFmpeg
 
@@ -565,7 +605,7 @@ release" address).
 `make` fills `licenses\` with everything a copy has to carry: this project's `LICENSE.txt`, `THIRD_PARTY_NOTICES.txt`
 (code compiled in), FFmpeg's license, and on Windows the licenses of the MSYS2 packages behind the bundled DLLs and
 the libraries linked in. `licenses\README.txt` lists those with their versions and where their exact source is, and
-holds a written offer for the source of the LGPL DLL among them (libiconv, which SDL3 uses): whoever publishes the
+holds a written offer for the source of the LGPL DLL among them (libusb, which SDL3 uses): whoever publishes the
 release makes that offer, so keep those sources at hand for three years (the MSYS2 address it gives is one copy).
 
 The exe creates the `mods` and `cheats` folders and the ini on first start. Players then add their own `data\` as
@@ -582,7 +622,8 @@ needs:
 - the Vulkan loader and headers, plus `curl` and optionally `nasm` for building FFmpeg (see "FFmpeg" above; no
   FFmpeg package needed);
 - `cmake` and the development files of what SDL uses on a desktop: X11 (with Xcursor, Xext, Xfixes, Xi, Xrandr,
-  Xss, Xtst), Wayland (wayland-protocols, libxkbcommon, libdecor), PipeWire, PulseAudio, ALSA, libudev and D-Bus.
+  Xss, Xtst), Wayland (wayland-protocols, libxkbcommon, libdecor), PipeWire, PulseAudio, ALSA, libudev, D-Bus and
+  libusb (the Switch 2 controllers; SDL loads the system's libusb-1.0.so.0 when one is plugged in).
   Like FFmpeg, the first build downloads pinned releases of SDL3 and shaderc (with glslang and SPIRV-Tools) to
   `third_party/`, checked against their SHA-256, and links them in statically, so the game runs on distributions
   that have neither (Ubuntu 24.04 has no SDL3) and the release needs nothing besides glibc, libstdc++ and the
@@ -617,7 +658,7 @@ Windows checkout, into its own folders so the Windows build is left alone:
 ```bash
 pacman -Syu --needed make git clang lld python cmake vulkan-headers vulkan-icd-loader nasm vulkan-swrast \
     libx11 libxcursor libxext libxfixes libxi libxrandr libxss libxtst wayland wayland-protocols libxkbcommon \
-    libdecor pipewire libpulse alsa-lib systemd-libs dbus
+    libdecor pipewire libpulse alsa-lib systemd-libs dbus libusb
 mkdir -p /usr/local/include/vma && cp /mnt/c/msys64/ucrt64/include/vma/vk_mem_alloc.h /usr/local/include/vma/
 make -j16 B=build-linux O=obj-linux     # in the repository, under /mnt/c/...
 ```

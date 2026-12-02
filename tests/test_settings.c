@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
     fputs("; Keep this comment\r\n[Display]\r\nMode = Borderless Window\r\nResolution = Desktop\r\nRenderResolution = Auto\r\n"
           "AspectRatio = 21:9\r\nFOV = 1.1 ; camera comment\r\n"
           "[Performance]\r\nFPS = 60\r\nFrameRate = 60\r\n[Monster HP]\r\nQuest101 = 0.6\r\nQuest102 = 1, 2, 3, 4\r\n"
-          "[Upscaler]\r\nUpscaler = FSR4\r\n"  // (from when FSR 4 existed: ignored, and kept like any unknown line)
+          "[Upscaler]\r\nUpscaler = FSR4\r\nMethod = SGSR2\r\n"  // (FSR 4's old line is ignored and kept like any unknown line)
           "[Future section]\r\nFutureOption = preserve-me", f);
     fclose(f);
     set_env("MHGU_CONFIG", path);
@@ -53,11 +53,12 @@ int main(int argc, char **argv) {
     assert(fabsf(config_live_fov()-1.6f)<0.001f && fabsf(config_live_fps()-144.5f)<0.001f);
     float camera_before=camera_fovy(0.5f,g_render_aspect);
     c.menu_confirm = MENU_CONFIRM_SOUTH; c.menu_scale = 170; c.fps = 120; c.fov = 1.2f; c.volume = 25; c.confirm_exit = 0; c.language = 1; c.button_icons = 2;
-    c.fxaa=0; c.msaa=4; c.vsync=0; c.face_buttons=FACE_LABEL; c.background_input=0; c.mouse_sensitivity=2.5f;
+    c.fxaa=0; c.msaa=4; c.vsync=0; c.face_buttons=FACE_LABEL; c.background_input=0; c.mouse_sensitivity=2.5f; c.mouse_sensitivity_y=1.5f; c.mouse_invert_y=1; c.mouse_smoothing=0.5f; c.mouse_capture=MOUSE_CAPTURE_HUNT;
     assert(config_save(&c,error,sizeof error) && !config_restart_required(&c));
     assert(config_live_fps()==120 && fabsf(config_live_fov()-1.2f)<0.001f);
     assert(config_live_msaa()==4 && !config_live_vsync() && !config_live_fxaa());
     assert(config_live_face_buttons()==FACE_LABEL && !config_live_background_input());
+    assert(config_live_mouse_sensitivity_y()==1.5f && config_live_mouse_invert_y()==1 && config_live_mouse_smoothing()==0.5f && config_live_mouse_capture()==MOUSE_CAPTURE_HUNT);
     assert(config_live_mouse_sensitivity()==2.5f && camera_fovy(0.5f,g_render_aspect)<camera_before);
     assert(camera_fovy(0.5f,g_render_aspect*1.002f)<camera_before && camera_fovy(0.5f,g_render_aspect*1.1f)==0.5f); // (pixel rounding)
     float aspect_was=g_render_aspect; uint32_t size_was[2]={g_render_size[0],g_render_size[1]};
@@ -112,7 +113,7 @@ int main(int argc, char **argv) {
     bad.menu_scale=201;assert(!config_save(&bad,error,sizeof error));
     bad = c; bad.button_icons = 3;
     assert(!config_save(&bad, error, sizeof error));
-    bad = c; bad.language = 2;
+    bad = c; bad.language = 4;  // (0-3: English, Spanish, Chinese, Korean)
     assert(!config_save(&bad, error, sizeof error));
     bad = c; bad.fov = NAN;
     assert(!config_save(&bad, error, sizeof error));
@@ -131,6 +132,10 @@ int main(int argc, char **argv) {
     assert(config_language() == 1); // Failed writes must not change the UI language.
     set_env("MHGU_CONFIG", path);
     set_env("MHGU_WINDOW", ""); set_env("MHGU_FOV", ""); set_env("MHGU_FRAMERATE", "");
+    set_env("MHGU_UPSCALER", "FSR3");  // the A/B override, before it is cleared below
+    g_config = initial; config_load();
+    assert(g_config.upscaler_method == UPSCALER_FSR3);
+    set_env("MHGU_UPSCALER", "");
     g_config = initial; config_load();
     Config loaded = config_editable();
     assert(loaded.language == 1 && config_language() == 1 && loaded.button_icons == 2);
@@ -175,21 +180,37 @@ int main(int argc, char **argv) {
     Config fsr_config=config_editable();
     assert(config_defaults().sync_small_monsters==1);
     assert(config_defaults().share_urgent==1);
+    assert(config_defaults().share_deviant==1);
     assert(config_defaults().shader_prewarm==1);
     assert(config_defaults().loading_indicator==1);
     assert(config_defaults().draw_distance==1.0f);
+    {  // [Graphics] AnisotropicFiltering: Off..16x, other spellings, nothing in between; live, no restart
+        assert(config_defaults().aniso==1);
+        const ConfigSetting *af=config_setting("AnisotropicFiltering");
+        Config t=config_defaults(); char v[32];
+        assert(af && config_setting("AF")==af && !af->restart);
+        assert(config_parse(af,"8x",&t) && t.aniso==8 && config_parse(af,"16",&t) && t.aniso==16);
+        config_format(af,&t,v,sizeof v); assert(!strcmp(v,"16x"));
+        assert(config_parse(af,"Off",&t) && t.aniso==1); config_format(af,&t,v,sizeof v); assert(!strcmp(v,"Off"));
+        assert(!config_parse(af,"3x",&t) && !config_parse(af,"32x",&t));
+        Config live=config_editable(); live.aniso=4; assert(config_save(&live,error,sizeof error) && config_live_aniso()==4);
+        assert(!config_restart_required(&live));
+        live.aniso=1; assert(config_save(&live,error,sizeof error) && config_live_aniso()==1);
+    }
     assert(config_defaults().mute_in_background==0);
     assert(config_defaults().combo_window==COMBO_LENIENT);
     assert(config_defaults().fxaa_mode==FXAA_ORIGINAL);
-    fsr_config.fsr=1;fsr_config.fsr_quality=FSR_BALANCED;
+    fsr_config.fsr=1;fsr_config.fsr_quality=FSR_BALANCED;fsr_config.upscaler_method=UPSCALER_SGSR2;
     fsr_config.fsr_sharpness=.65f;fsr_config.fsr_objmotion=0;fsr_config.fsr_reactive=.35f;fsr_config.fsr_animsurf=0;
     fsr_config.msaa=8;fsr_config.fxaa=1;
     assert(config_save(&fsr_config,error,sizeof error));assert(config_restart_required(&fsr_config));
     text = read_file(path);
-    assert(strstr(text, "Sharpness = 0.65\r\n") && strstr(text, "Reactive = 0.35\r\n") && strstr(text, "Upscaler = FSR4\r\n"));
+    assert(strstr(text, "Sharpness = 0.65\r\n") && strstr(text, "Reactive = 0.35\r\n") && strstr(text, "Upscaler = FSR4\r\n") &&
+           strstr(text, "Method = SGSR2\r\n"));
     free(text);
     g_config=initial;config_load();Config fsr_saved=config_editable();
-    assert(fsr_saved.fsr && fsr_saved.fsr_quality==FSR_BALANCED);
+    assert(fsr_saved.fsr && fsr_saved.fsr_quality==FSR_BALANCED && fsr_saved.upscaler_method==UPSCALER_SGSR2);
+    assert(config_restart_key("Method"));
     assert(fabsf(fsr_saved.fsr_sharpness-.65f)<.001f && fabsf(fsr_saved.fsr_reactive-.35f)<.001f);
     assert(!fsr_saved.fsr_objmotion && !fsr_saved.fsr_animsurf);
     assert(config_live_msaa()==1 && config_live_fxaa()==0);
@@ -201,6 +222,7 @@ int main(int argc, char **argv) {
     assert(config_save(&fsr_saved,error,sizeof error) && !config_restart_required(&fsr_saved));
     assert(fabsf(config_live_fsr_sharpness()-.2f)<.001f && fabsf(config_live_fsr_reactive()-.5f)<.001f);
     assert(!config_restart_key("Sharpness") && !config_restart_key("Reactive"));
+    bad=fsr_saved;bad.upscaler_method=7;assert(!config_save(&bad,error,sizeof error));
     bad=fsr_saved;bad.fsr_quality=5;assert(!config_save(&bad,error,sizeof error));
     bad=fsr_saved;bad.fsr_sharpness=NAN;assert(!config_save(&bad,error,sizeof error));
     bad=fsr_saved;bad.fsr_reactive=1.1f;assert(!config_save(&bad,error,sizeof error));
@@ -263,6 +285,21 @@ int main(int argc, char **argv) {
     assert(config_editable().binds[BIND_B][0] == SDL_SCANCODE_F && !config_editable().binds[BIND_B][1]);
     assert(config_editable().binds[BIND_RSTICK][1] == SDL_SCANCODE_RALT);
     remove(path);
-    puts("PASS: INI round trip, Auto/Desktop, environment overrides, comments/unknown keys, duplicate aliases, quest removal, invalid input, atomic write failure, live volume and English/Spanish, icons, hot settings, keybinds and restart classification.");
+    // A new player (no file yet): the menu in the system's language, when the menu has it, written to the new file;
+    // a file that is there keeps its own (English above, with no Language line)
+    const char *const locales[][2] = {{"ko-KR", "\nLanguage = 한국어"}, {"zh_TW", "\nLanguage = 中文"},
+                                      {"es", "\nLanguage = Spanish"}, {"fr-FR", "\nLanguage = English"}};
+    for (int i = 0; i < 4; i++) {
+        set_env("MHGU_LOCALE", locales[i][0]);
+        g_config = initial; config_load();
+        text = read_file(path);
+        const char *at = strstr(text, locales[i][1]);  // (the platform's line ends)
+        assert(g_config.language == (i == 3 ? 0 : 3 - i) && at && strchr("\r\n", at[strlen(locales[i][1])]));
+        free(text);
+        g_config = initial; config_load();  // (the file now there: what it says)
+        assert(g_config.language == (i == 3 ? 0 : 3 - i));
+        remove(path);
+    }
+    puts("PASS: INI round trip, Auto/Desktop, environment overrides, comments/unknown keys, duplicate aliases, quest removal, invalid input, atomic write failure, live volume and English/Spanish, icons, hot settings, keybinds and restart classification, a new player's menu language.");
     return 0;
 }

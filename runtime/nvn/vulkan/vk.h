@@ -46,9 +46,12 @@ typedef struct {
     PFN_vkWaitSemaphores wait_semaphores;
     bool api11;                // a device below Vulkan 1.2 (or MHGU_VK11=1): no 1.2 structures, SPIR-V 1.3, no FSR
     bool fences;               // no timeline semaphores (always with api11): exec.c numbers submissions with fences
+    bool no_poll;              // (with fences) never ask the driver whether work is done: a thread waits (exec.c)
+    bool bias_sync;            // RADV: a barrier where a depth-only pass's polygon offset / polygon state changes (exec.c draw)
     bool no_mirror_clamp;      // api11 without VK_KHR_sampler_mirror_clamp_to_edge: textures.c mirrors and repeats
     VkCommandPool pool;        // render thread only
     bool divisor, demote, custom_border, depth_clamp, stencil_export, sample_shading;
+    float max_aniso;           // samplers' anisotropy limit: 1 without the samplerAnisotropy feature (textures.c vk_sampler)
     // VK_EXT_depth_bias_control (exec.c): a DEPTH24_STENCIL8 the GPU makes as D32_SFLOAT_S8_UINT (AMD) gets the game's
     // polygon offsets in D24 steps, as on the Switch; without it the float format's steps can be smaller and decals flicker
     // (a Vulkan header older than 1.3.268 has no such extension: never set then)
@@ -129,6 +132,8 @@ typedef struct TexBackend {
     VkFormat format;
     VkImageViewType base_type;
     uint32_t width, height, depth, layers, levels, samples;
+    float sx, sy;  // resolution scaling: width / the guest's width (and height), 1 for images made at the guest's size
+                   // (0 for the renderer's own images: treated as 1). textures.c tex_scalable
     VkImageAspectFlags aspect;
     bool gpu_owned, uploaded, dynamic;
     uint64_t data_hash, sample_hash, checked_frame, full_frame;
@@ -163,6 +168,10 @@ uint32_t vk_tex_texel_size(const TexBackend *b);
 void vk_tex_decode(const TexBackend *b, const uint8_t *blocks, uint32_t w, uint32_t h, uint8_t *out);
 
 TexBackend *vk_tex(NvnTexture *t, bool for_render);  // backend image (uploads CPU contents unless for_render)
+// Resolution scaling (textures.c): b's image is larger than the guest's texture (b->sx / b->sy above 1)
+static inline bool vk_tex_scaled(const TexBackend *b) { return b && b->sx > 1.0f; }
+static inline float vk_tex_sx(const TexBackend *b) { return b && b->sx > 0.0f ? b->sx : 1.0f; }
+static inline float vk_tex_sy(const TexBackend *b) { return b && b->sy > 0.0f ? b->sy : 1.0f; }
 VkFormat vk_format(uint32_t nvn_format);
 bool vk_format_alpha_one(uint32_t nvn_format);
 bool renderer_format_is_depth(uint32_t f);
@@ -177,7 +186,7 @@ VkImageView vk_dummy_view(int textype);
 TexBackend *vk_tex_ms(TexBackend *b, uint32_t samples);  // b's multisampled companion (created on first use)
 TexBackend *vk_tex_ms_readable(TexBackend *m);  // a sampled copy for its resolve
 void vk_ms_resolve(TexBackend *b);  // (exec.c) b up to date with its multisampled companion before b is read
-VkSampler vk_sampler(NvnSamplerDesc *d);
+VkSampler vk_sampler(NvnSamplerDesc *d, bool raise_aniso);  // raise_aniso: [Graphics] AnisotropicFiltering applies (3D draws)
 VkSampler vk_default_sampler(bool linear);
 void vk_image_init_layout(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect);
 // Destruction once every submission that may use the object has completed.

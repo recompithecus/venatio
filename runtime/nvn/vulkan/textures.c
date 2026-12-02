@@ -247,9 +247,38 @@ void vk_defer_view(VkImageView v) { vk_framebuffers_forget_view(v); defer((Dead)
 void vk_defer_framebuffer(VkFramebuffer f) { defer((Dead){.fb = f}); }
 void vk_defer_buffer(VkBuffer b, VmaAllocation mem) { defer((Dead){.buf = b, .mem = mem}); }
 
+// ---- resolution scaling (config.c: g_rscale above 1)
+// The game renders at g_render_size; its screen-sized render targets are made g_rscale times larger here, and exec.c
+// maps the guest's pixel units onto them (viewports, scissors, copies, the shaders' texel coordinates and FragCoord
+// through the rscale table). Scaled: 2D render targets (NVN's COMPRESSIBLE flag, which every target the game makes has
+// and its loaded textures don't) of the render size or a halving of it (1920x1080, 960x540 ... 60x33 in the game's
+// bloom chain: rounded down, or up). Not the shadow maps (their own sizes) nor the handheld-size twins the game makes
+// at the same storage (1280x720 and its halvings: never rendered to while docked).
+static bool tex_scalable(const NvnTexture *t) {
+    if (g_rscale[0] <= 1.0f && g_rscale[1] <= 1.0f) return false;
+    if (t->target != 1 || t->samples > 1 || !(t->flags & 8) || !t->width || !t->height) return false;
+    for (int k = 0; k < 8; k++) {
+        uint32_t m = (1u << k) - 1, w0 = g_render_size[0] >> k, h0 = g_render_size[1] >> k;
+        uint32_t w1 = (g_render_size[0] + m) >> k, h1 = (g_render_size[1] + m) >> k;
+        if (!w0 || !h0) break;
+        if ((t->width == w0 || t->width == w1) && (t->height == h0 || t->height == h1)) return true;
+    }
+    return false;
+}
+
 static void create_image(NvnTexture *t, TexBackend *b) {
     VkFmt mf = fmt_of(t->format);
     uint32_t tw = t->width ? t->width : 1, th = t->height ? t->height : 1;
+    b->sx = b->sy = 1.0f;
+    if (tex_scalable(t)) {
+        tw = (uint32_t)lroundf((float)tw * g_rscale[0]), th = (uint32_t)lroundf((float)th * g_rscale[1]);
+        if (!tw) tw = 1;
+        if (!th) th = 1;
+        b->sx = (float)tw / (float)t->width, b->sy = (float)th / (float)t->height;
+        static int nlog;
+        if (nlog++ < 24 || getenv("MHGU_TEX_LOG"))
+            LOG("[vk] render target %ux%u (format %#x) made %ux%u (resolution scaling)\n", t->width, t->height, t->format, tw, th);
+    }
     VkImageType type = VK_IMAGE_TYPE_2D;
     uint32_t layers = 1, depth = 1;
     switch (t->target) {
@@ -414,6 +443,22 @@ static TexBackend *tex_backend(NvnTexture *t) {
 
 void backend_texture_destroyed(NvnTexture *t) {
     vk_lock();
+    // The texture pools' slots still naming it are emptied: a real pool holds a copy of the descriptor, so the game may
+    // finalize a texture whose slot a later draw still samples (an area change), and here that slot would point at freed
+    // memory (0.17.6 report: a crash in upload_pending, a 2D slot turned 1D once the memory was reused). An empty slot
+    // draws the black stand-in. (Under vk_lock: the render thread reads the slots while executing.)
+    extern NvnDescPool *g_texture_pools[64];
+    int emptied = 0;
+    for (int p = 0; p < 64 && g_texture_pools[p]; p++) {
+        NvnTexEntry *e = g_texture_pools[p]->entries;
+        for (int i = 0, n = g_texture_pools[p]->count; i < n; i++)
+            if (e[i].tex == t) e[i].tex = NULL, emptied++;
+    }
+    static bool logged;
+    if (emptied && !logged) {
+        logged = true;
+        LOG("[tex] a texture finalized while in %d texture pool slot(s): emptied (logged once)\n", emptied);
+    }
     TexBackend *b = t->backend;
     if (b) {
         destroy_image(b);
@@ -438,6 +483,7 @@ static bool pt_init(void) {
     int n = plat_written_pages((uint64_t)(uintptr_t)G2H(HEAP_BASE), PT_PAGE, &one, 1, &pg);
     pt_state = n >= 0 && pg == PT_PAGE;
     if (!pt_state) { LOG("[vk] no page write tracking (%d): textures are checked by hashing\n", n); return false; }
+    LOG("[vk] page write tracking on (%s): textures and buffers are checked by the pages written\n", plat_write_watch_mode());
     pt_gen = calloc(HEAP_MAX / PT_PAGE, sizeof *pt_gen);
     pt_gen[0] = ++pt_cur;
     return true;
@@ -524,7 +570,21 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (t->flags & 0x10) b->dynamic = true;
     if (full_hash_budget_frame != frame + 1) { full_hash_budget_frame = frame + 1; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)G2H((uint32_t)t->addr);
-    bool full = b->dynamic || !b->uploaded;
+    // MHGU_WW_VERIFY=1 (tests of the page write tracking): every texture hashed in full, and one the tracking calls
+    // unchanged whose data changed anyway is logged as a missed write (and uploaded)
+    static int verify = -1;
+    if (verify < 0) verify = getenv("MHGU_WW_VERIFY") != NULL;
+    static uint64_t vf_t0, vf_missed, vf_checked;
+    if (verify) {
+        uint64_t tn = plat_now_ns();
+        if (!vf_t0) vf_t0 = tn;
+        if (tn - vf_t0 > 2000000000ull) {
+            LOG("[ww] 2s: %llu unchanged textures verified, %llu missed writes, %llu write faults so far\n",
+                (unsigned long long)vf_checked, (unsigned long long)vf_missed, (unsigned long long)plat_write_watch_faults());
+            vf_t0 = tn, vf_checked = 0;
+        }
+    }
+    bool full = b->dynamic || !b->uploaded || verify;
     bool periodic = frame - b->full_frame >= 120 && full_hash_budget >= total;  // (safety net: a full hash now and then)
     if (!full && periodic) { full = true; full_hash_budget -= total; }
     // page write tracking: texture memory the CPU hasn't written since the last check is not hashed at all
@@ -532,7 +592,14 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     int ch = vk_pages_changed(t->addr, total, b->wgen, &now);
     if (ch >= 0) {
         b->wgen = now;
-        if (!ch && b->uploaded && !periodic) return;
+        if (!ch && b->uploaded && !periodic) {
+            if (!verify) return;
+            vf_checked++;
+            if (hash_full(mem, total) == b->data_hash) return;
+            if (vf_missed++ < 20)
+                LOG("[ww] missed write: texture at %08llx (%llu bytes) changed with no page written\n",
+                    (unsigned long long)t->addr, (unsigned long long)total);
+        }
     }
     if (!full) {
         uint64_t sh = fnv_sample(mem, total);
@@ -542,6 +609,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     b->full_frame = frame;
     b->sample_hash = fnv_sample(mem, total);
     if (b->uploaded && h == b->data_hash) return;
+    // (hle/prompts.c: the button glyphs' textures, by their data - a backend is reused for a quest's textures, so not
+    // only its first upload)
+    { void prompts_texture_seen(uint32_t, const uint8_t *, uint64_t); prompts_texture_seen((uint32_t)t->addr, mem, total); }
     if (b->uploaded && h != b->data_hash) b->dynamic = true;
     b->data_hash = h;
     b->uploaded = true;
@@ -826,8 +896,58 @@ static VkCompareOp compare_op(uint32_t f) {
     }
 }
 
-VkSampler vk_sampler(NvnSamplerDesc *d) {
-    if (d->backend) return (VkSampler)d->backend;
+// The anisotropy a sampler gets: the game's own, raised to [Graphics] AnisotropicFiltering on mipmapped textures with a
+// linear minifying filter (never lowered; shadow-map compares and point-sampled lookups stay as the game has them), within
+// what the GPU allows. (The game asks for it on very few samplers: in a quest one of about 14 has 16x, the rest 1x.)
+// Not raised for a flat draw (raise false: no depth test, the HUD, menus, the loading screen): a screen-facing picture
+// gains nothing from it, and the loading backdrop's tiles (one 1024x1024 mipmapped atlas through the game's trilinear
+// repeat sampler, slightly minified) showed light seams where they meet with it, flickering as they scroll.
+static float sampler_aniso(const NvnSamplerDesc *d, bool raise) {
+    int af = config_live_aniso();
+    if (!af) return 1;  // (debug, the control file's "af 0": none at all, to compare)
+    float a = d->max_aniso > 1 ? d->max_aniso : 1;
+    if (raise && af > a && (d->min_filter == 3 || d->min_filter == 5) && !d->compare_mode) a = (float)af;
+    return fminf(a, g_vk.max_aniso);
+}
+
+// Samplers by their settings: a desc's backend is its entry, and a desc whose anisotropy (the setting, live) or FSR LOD
+// bias changed takes another entry. VkSamplers are never destroyed (few kinds; a change of the setting reuses them).
+// Only the render thread (exec.c) calls vk_sampler.
+typedef struct {
+    NvnSamplerDesc key;  // (up to border: backend and the padding before it are not compared)
+    float aniso, bias;
+    VkSampler s;
+} SamplerEntry;
+#define SAMPLER_KEY_SIZE (offsetof(NvnSamplerDesc, border) + sizeof(((NvnSamplerDesc *)0)->border))
+static SamplerEntry **sampler_cache;
+static int sampler_count, sampler_cap;
+static VkSampler create_sampler(const NvnSamplerDesc *d, float aniso);
+
+VkSampler vk_sampler(NvnSamplerDesc *d, bool raise_aniso) {
+    float aniso = sampler_aniso(d, raise_aniso);
+    SamplerEntry *e = d->backend;
+    if (e && e->aniso == aniso && e->bias == g_fsr_lod_bias) return e->s;
+    for (int i = 0; i < sampler_count; i++) {
+        e = sampler_cache[i];
+        if (e->aniso == aniso && e->bias == g_fsr_lod_bias && !memcmp(&e->key, d, SAMPLER_KEY_SIZE)) {
+            d->backend = e;
+            return e->s;
+        }
+    }
+    if (sampler_count == sampler_cap) {
+        sampler_cap = sampler_cap ? sampler_cap * 2 : 64;
+        sampler_cache = realloc(sampler_cache, sampler_cap * sizeof *sampler_cache);
+    }
+    e = calloc(1, sizeof *e);
+    memcpy(&e->key, d, SAMPLER_KEY_SIZE);
+    e->aniso = aniso, e->bias = g_fsr_lod_bias;
+    e->s = create_sampler(d, aniso);
+    sampler_cache[sampler_count++] = e;
+    d->backend = e;
+    return e->s;
+}
+
+static VkSampler create_sampler(const NvnSamplerDesc *d, float aniso) {
     VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = d->mag_filter == 1 ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
     uint32_t mf = d->min_filter;
@@ -854,7 +974,7 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     if (mf > 1) si.mipLodBias += g_fsr_lod_bias;  // (FSR: textures as sharp as at the output size; config.c)
     const char *force = getenv("MHGU_TEX_LOD");  // (debug) mipmapped samplers: only this level (shows mip contents)
     if (force && mf > 1) { si.minLod = si.maxLod = (float)atof(force); si.mipLodBias = 0; }
-    if (d->max_aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = fminf(d->max_aniso, 16); }
+    if (aniso > 1) { si.anisotropyEnable = VK_TRUE; si.maxAnisotropy = aniso; }
     if (d->compare_mode) { si.compareEnable = VK_TRUE; si.compareOp = compare_op(d->compare_func); }
     VkSamplerCustomBorderColorCreateInfoEXT cb = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT};
     if (border) {  // the standard colours; others need VK_EXT_custom_border_color (else the nearest standard one)
@@ -875,9 +995,8 @@ VkSampler vk_sampler(NvnSamplerDesc *d) {
     VkSampler s;
     VK_CHECK(vkCreateSampler(g_vk.dev, &si, NULL, &s));
     if (getenv("MHGU_SAMPLER_LOG"))
-        LOG("[sampler] min %u mag %u wrap %u,%u,%u lod %g..%g bias %g aniso %g compare %u\n", mf, d->mag_filter, d->wrap[0],
-            d->wrap[1], d->wrap[2], d->lod_min, d->lod_max, d->lod_bias, d->max_aniso, d->compare_mode);
-    d->backend = (void *)s;
+        LOG("[sampler] min %u mag %u wrap %u,%u,%u lod %g..%g bias %g aniso %g (used %g) compare %u\n", mf, d->mag_filter,
+            d->wrap[0], d->wrap[1], d->wrap[2], d->lod_min, d->lod_max, d->lod_bias, d->max_aniso, aniso, d->compare_mode);
     return s;
 }
 

@@ -18,9 +18,20 @@
 // aim camera (0x226e84) takes +0x9ec from that yaw and +0x9e8 from that pitch, spread over its aim limits (camera
 // parameters 0x1d up and 0x1e down, degrees), and steps +0x9d8 / +0x9dc straight toward them. So 0x4a1738 is hooked
 // too, with the invert option for aiming (options byte +0x66), adding to the eye's angles as well (no lag).
+// On a ballista (mode 2) the aim is a whole number from -100 (35 degrees down) to 100 (45 up) that the game truncates
+// every update, so the mouse moves it in whole units (ballista_pitch).
+//
+// Walking while aimed with a bowgun (action 0002:016) runs both each update: 0x4a1738, then the stick handler, so the
+// mouse goes to the camera. The yaw sticks (the hunter follows the camera), but the aim camera, still running, puts
+// +0x9e8 back from the hunter's aim pitch, so the mouse couldn't aim up or down. So the aim camera is hooked as well:
+// when it ran for this camera since the stick handler last did, its pitch follows the aim, and the mouse's pitch
+// goes to the aim as in 0x4a1738's hook. Its yaw goes to the camera and also straight to the hunter's yaw and the
+// eye's, which otherwise ease toward the camera's over many updates (it felt like the stick). (The Bow charging on the move runs both too, but not the aim camera: there
+// the camera's own pitch is the aim, and stays the mouse's.)
 //
 // Where neither runs (villages, whose camera doesn't turn, or other cameras) host_input.c gives the mouse to the
 // right stick as before (mousecam_active).
+#include <math.h>
 #include <pthread.h>
 
 #include "../config.h"
@@ -30,6 +41,7 @@
 #define FN_CAMERA_STICK 0x2255ccu  // uQuestCamera's right stick handler: r0 = the camera, r1 = the invert bits
 #define FN_AIM_TURN     0x4a1738u  // the hunter's turn while aiming: r0 = the player, r1 = the mode
 #define FN_CAM_PARAM    0x21eadcu  // (camera, parameter): s0 = the camera's parameter
+#define FN_AIM_CAMERA   0x226e84u  // the aim camera's update: r0 = the camera
 #define G_OPTIONS       0x1a8ca48u  // the game's options object *
 #define OPT_AIM_INVERT  0x66u      // options byte: the invert bits while aiming
 #define QC_PLAYER       0x85cu
@@ -56,8 +68,13 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static float g_dx, g_dy;           // counts moved since the handler last ran (x right, y down)
 static volatile uint64_t g_seen_ns;  // when a handler last ran
 static float g_rest_yaw, g_rest_pitch;  // (the fractions of a unit left over, so slow movements add up)
+static float g_trail_dx, g_trail_dy;    // (counts a smoothing setting still holds back)
+static int g_log_on = -1;               // MHGU_MOUSECAM_LOG=1: every turn applied, with the camera's angles
+static bool g_last_aim;                 // (the last turn went to the aiming hunter)
 static uint32_t g_cam;             // (the game's thread) the camera the stick handler last had
 static uint32_t g_stick_runs;      // (the game's thread) how many times it ran
+static uint32_t g_aimcam_cam, g_aimcam_runs;  // (the game's thread) the camera the aim camera last ran for, at which g_stick_runs
+static uint32_t g_aim_mode;        // (the game's thread) the mode 0x4a1738 last had
 
 static bool sane(uint32_t a) { return a >= 0x08000000u && a < 0xF0000000u && !(a & 3); }
 
@@ -80,10 +97,21 @@ static bool take_turn(uint32_t invert, int *iy, int *ip) {
     float dx = g_dx, dy = g_dy;
     g_dx = g_dy = 0;
     pthread_mutex_unlock(&g_lock);
-    if (!seen || now - seen >= ACTIVE_NS) g_rest_yaw = g_rest_pitch = 0, dx = dy = 0;  // (moved while it didn't run)
+    if (!seen || now - seen >= ACTIVE_NS) g_rest_yaw = g_rest_pitch = g_trail_dx = g_trail_dy = 0, dx = dy = 0;  // (moved while it didn't run)
+    float sm = config_live_mouse_smoothing();  // (smoothing: each update takes the share of what is waiting that 1 - sm says)
+    if (sm > 0.0f) {
+        g_trail_dx += dx, g_trail_dy += dy;
+        dx = g_trail_dx * (1.0f - sm), dy = g_trail_dy * (1.0f - sm);
+        g_trail_dx -= dx, g_trail_dy -= dy;
+        if (fabsf(g_trail_dx) < 0.01f && fabsf(dx) < 0.01f) g_trail_dx = 0, dx = 0;
+        if (fabsf(g_trail_dy) < 0.01f && fabsf(dy) < 0.01f) g_trail_dy = 0, dy = 0;
+    } else {
+        g_trail_dx = g_trail_dy = 0;
+    }
     if (dx == 0 && dy == 0) return false;
     float s = MOUSECAM_DEG_PER_COUNT * UNITS_PER_DEG * config_live_mouse_sensitivity();
-    float yaw = -dx * s, pitch = -dy * s;  // (right turns the yaw down, up raises the pitch: as the stick)
+    float yaw = -dx * s, pitch = -dy * s * config_live_mouse_sensitivity_y();  // (right turns the yaw down, up raises the pitch: as the stick)
+    if (config_live_mouse_invert_y()) pitch = -pitch;
     if (invert & 1) pitch = -pitch;
     if (invert & 2) yaw = -yaw;
     yaw += g_rest_yaw, pitch += g_rest_pitch;
@@ -94,15 +122,51 @@ static bool take_turn(uint32_t invert, int *iy, int *ip) {
 
 static int clamp_pitch(int p) { return p < -PITCH_MAX ? -PITCH_MAX : p > PITCH_MAX ? PITCH_MAX : p; }
 
+static void log_turn(const char *what, uint32_t cam, int iy, int ip, uint32_t yaw0, uint32_t pitch0) {
+    if (g_log_on < 0) g_log_on = getenv("MHGU_MOUSECAM_LOG") != NULL;
+    if (!g_log_on) return;
+    LOG("[mousecam] %s turn yaw %+d pitch %+d units; camera yaw %04x -> %04x, pitch %04x -> %04x\n", what, iy, ip, yaw0,
+        LD32(cam + QC_YAW_TO) & 0xffffu, pitch0, LD32(cam + QC_PITCH_TO) & 0xffffu);
+}
+
+// (control file "camstat": where the hunt camera looks and whether the mouse has it)
+void mousecam_status(void) {
+    uint32_t cam = g_cam;
+    if (!sane(cam)) return (void)LOG("[mousecam] no hunt camera seen yet (active %d)\n", mousecam_active());
+    LOG("[mousecam] camera %08x active %d yaw %04x (now %04x) pitch %04x (now %04x) aim-last %d\n", cam, mousecam_active(),
+        LD32(cam + QC_YAW_TO) & 0xffffu, LD32(cam + QC_YAW_NOW) & 0xffffu, LD32(cam + QC_PITCH_TO) & 0xffffu,
+        LD32(cam + QC_PITCH_NOW) & 0xffffu, g_last_aim);
+}
+
+static int aim_pitch_turn(Cpu *c, uint32_t cam, uint32_t pl, uint32_t mode, int ip);
+
 static void camera_stick(Cpu *c) {
     uint32_t cam = c->r[0], invert = c->r[1];
+    bool aim_cam = cam == g_aimcam_cam && g_aimcam_runs == g_stick_runs;  // (the aim camera ran since the last time)
     fnhook_call_original(c, FN_CAMERA_STICK);
     g_cam = cam, g_stick_runs++;
     int iy, ip;
     if (!take_turn(invert, &iy, &ip) || !sane(cam)) return;
+    g_last_aim = false;
+    uint32_t yaw0 = LD32(cam + QC_YAW_TO) & 0xffffu, pitch0 = LD32(cam + QC_PITCH_TO) & 0xffffu;
     if (iy) {
         ST32(cam + QC_YAW_TO, (LD32(cam + QC_YAW_TO) + (uint32_t)iy) & 0xffffu);
         ST32(cam + QC_YAW_NOW, (LD32(cam + QC_YAW_NOW) + (uint32_t)iy) & 0xffffu);
+    }
+    uint32_t pl = LD32(cam + QC_PLAYER);
+    if (aim_cam && sane(pl)) {  // (the eye follows the hunter's aim: turn the hunter and the eye too, without their easing)
+        if (iy) {
+            ST32(pl + PL_AIM_YAW, (LD32(pl + PL_AIM_YAW) + (uint32_t)iy) & 0xffffu);
+            ST32(cam + QC_EYE_YAW, (LD32(cam + QC_EYE_YAW) + (uint32_t)iy) & 0xffffu);
+        }
+        if (!ip) {
+            if (g_log_on == 1) LOG("[mousecam] camera turn yaw %+d units (aiming); camera yaw %04x -> %04x\n", iy, yaw0, LD32(cam + QC_YAW_TO) & 0xffffu);
+            return;
+        }
+        if ((LD8(LD32(G_OPTIONS) + OPT_AIM_INVERT) ^ invert) & 1) ip = -ip;  // (the aim's invert option; the fraction left stays the camera's way)
+        int moved = aim_pitch_turn(c, cam, pl, g_aim_mode, ip);
+        if (g_log_on == 1) LOG("[mousecam] camera turn yaw %+d units, aim pitch %+d units (moved %+d, mode %u); camera yaw %04x -> %04x\n", iy, ip, moved, g_aim_mode, yaw0, LD32(cam + QC_YAW_TO) & 0xffffu);
+        return;
     }
     if (ip) {
         int to = (int16_t)LD32(cam + QC_PITCH_TO), next = clamp_pitch(to + ip);
@@ -111,6 +175,7 @@ static void camera_stick(Cpu *c) {
         ST32(cam + QC_PITCH_NOW, (uint32_t)now_p & 0xffffu);
         if (next != to + ip) g_rest_pitch = 0;  // (at the limit)
     }
+    log_turn("camera", cam, iy, ip, yaw0, pitch0);
 }
 
 static float cam_param(Cpu *c, uint32_t cam, uint32_t id) {
@@ -134,30 +199,66 @@ static int aim_pitch(Cpu *c, uint32_t cam, uint32_t pl, int ip) {
     return (int)((aim - was) * units_per_aim);
 }
 
+// The ballista's aim (mode 2) moved by ip camera units. Its aim (+0x14b8) is a whole number the game truncates every
+// update (toward 0: a fraction written here would drag the aim back to 0 one unit an update), 100 = 45 degrees up and
+// -100 = 35 degrees down; +0x2714 is made from it as 0x4a1738 does. The fraction of an aim unit waits for the next turn.
+static void ballista_pitch(uint32_t pl, int ip) {
+    static float rest;
+    float was = (float)(int)LDF(pl + PL_AIM_PITCH);
+    float per = (was > 0.0f || (was == 0.0f && ip > 0) ? 45.0f : 35.0f) * UNITS_PER_DEG / AIM_PITCH_MAX;
+    float d = (float)ip / per + rest;
+    int whole = (int)d;
+    rest = d - (float)whole;
+    float aim = was + (float)whole;
+    if (aim > AIM_PITCH_MAX) aim = AIM_PITCH_MAX, rest = 0, g_rest_pitch = 0;
+    if (aim < -AIM_PITCH_MAX) aim = -AIM_PITCH_MAX, rest = 0, g_rest_pitch = 0;
+    STF(pl + PL_AIM_PITCH, aim);
+    ST16(pl + PL_AIM_LEAN, (uint16_t)(int)(aim / AIM_PITCH_MAX * (aim >= 0.0f ? 45.0f : 35.0f) * 182.044449f + 0.5f));
+}
+
+// The aiming hunter's pitch moved by ip camera units, the eye's with it: the units the eye moved.
+static int aim_pitch_turn(Cpu *c, uint32_t cam, uint32_t pl, uint32_t mode, int ip) {
+    if (mode == 2) return ballista_pitch(pl, ip), 0;
+    if (mode == 1) {
+        int lean = (int16_t)LD16(pl + PL_AIM_LEAN) + ip;
+        ST16(pl + PL_AIM_LEAN, lean < -AIM_LEAN_MAX ? -AIM_LEAN_MAX : lean > AIM_LEAN_MAX ? AIM_LEAN_MAX : lean);
+        return 0;
+    }
+    int moved = aim_pitch(c, cam, pl, ip);
+    ST32(cam + QC_EYE_PITCH, (LD32(cam + QC_EYE_PITCH) + (uint32_t)moved) & 0xffffu);
+    return moved;
+}
+
 static void aim_turn(Cpu *c) {
     uint32_t pl = c->r[0], mode = c->r[1], cam = g_cam;
     fnhook_call_original(c, FN_AIM_TURN);
+    g_aim_mode = mode;
     static uint32_t last_runs;
     bool stick_ran = g_stick_runs != last_runs;  // (some options keep the stick on the camera while aiming)
     last_runs = g_stick_runs;
     if (stick_ran || !sane(pl) || !sane(cam) || LD32(cam + QC_PLAYER) != pl) return;
     int iy, ip;
     if (!take_turn(LD8(LD32(G_OPTIONS) + OPT_AIM_INVERT), &iy, &ip)) return;
+    g_last_aim = true;
+    uint32_t yaw0 = LD32(pl + PL_AIM_YAW) & 0xffffu, pitch0 = LD32(cam + QC_EYE_PITCH) & 0xffffu;
     if (iy) {
         ST32(pl + PL_AIM_YAW, (LD32(pl + PL_AIM_YAW) + (uint32_t)iy) & 0xffffu);
         ST32(cam + QC_EYE_YAW, (LD32(cam + QC_EYE_YAW) + (uint32_t)iy) & 0xffffu);
     }
     if (!ip) return;
-    if (mode == 1) {
-        int lean = (int16_t)LD16(pl + PL_AIM_LEAN) + ip;
-        ST16(pl + PL_AIM_LEAN, lean < -AIM_LEAN_MAX ? -AIM_LEAN_MAX : lean > AIM_LEAN_MAX ? AIM_LEAN_MAX : lean);
-    } else {
-        int moved = aim_pitch(c, cam, pl, ip);
-        ST32(cam + QC_EYE_PITCH, (LD32(cam + QC_EYE_PITCH) + (uint32_t)moved) & 0xffffu);
-    }
+    aim_pitch_turn(c, cam, pl, mode, ip);
+    if (g_log_on == 1) LOG("[mousecam] aim turn yaw %+d pitch %+d units; hunter yaw %04x -> %04x, eye pitch %04x -> %04x (mode %u)\n", iy, ip, yaw0, LD32(pl + PL_AIM_YAW) & 0xffffu, pitch0, LD32(cam + QC_EYE_PITCH) & 0xffffu, mode);
+}
+
+static void aim_camera(Cpu *c) {
+    uint32_t cam = c->r[0];
+    fnhook_call_original(c, FN_AIM_CAMERA);
+    g_aimcam_cam = cam, g_aimcam_runs = g_stick_runs;
 }
 
 void mousecam_init(void) {
+    g_log_on = getenv("MHGU_MOUSECAM_LOG") != NULL;
     fnhook_set(FN_CAMERA_STICK, hle_register("mousecam:camera_stick", camera_stick));
     fnhook_set(FN_AIM_TURN, hle_register("mousecam:aim_turn", aim_turn));
+    fnhook_set(FN_AIM_CAMERA, hle_register("mousecam:aim_camera", aim_camera));
 }

@@ -4,7 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "../forge.h"
 #include "../kernel.h"
+#include "../pause.h"
 #include "nvn.h"
 
 static uint64_t next_debug_id = 1;
@@ -36,6 +38,7 @@ NVN(nvnDeviceBuilderGetFlags) { RET(G(uint32_t, A(0), 0)); }
 NVN(nvnDeviceInitialize) {
     static bool once;
     if (!once) { once = true; backend_init(); }
+    forge_nvn_device((uint32_t)A(0));  // (Forge plugins' forge_onNvnInit)
     LOG("[nvn] device initialized\n");
     RET(1);
 }
@@ -172,6 +175,12 @@ NVN(nvnMemoryPoolInitialize) {
     p->size = G(uint64_t, A(1), 0x18);
     p->flags = G(uint32_t, A(1), 8);
     plat_commit(GUEST_BASE + p->storage, p->size);
+    if (getenv("MHGU_POOL_LOG")) {  // (debug: which game code makes which pool)
+        char tag[96];
+        snprintf(tag, sizeof tag, "[nvn] pool %08llx at %08llx +%llx flags %x", (unsigned long long)A(0),
+                 (unsigned long long)p->storage, (unsigned long long)p->size, p->flags);
+        kernel_log_guest_stack(tag, c);
+    }
     SET_HOST(A(0), p);
     RET(1);
 }
@@ -541,17 +550,44 @@ NVN(nvnTexturePoolSetDebugLabel) { (void)c; }
 NVN(nvnTexturePoolGetMemoryPool) { RET(G(uint64_t, A(0), 8)); }
 NVN(nvnTexturePoolGetMemoryOffset) { RET(G(uint64_t, A(0), 16)); }
 NVN(nvnTexturePoolGetSize) { RET(G(uint32_t, A(0), 24)); }
-static void register_texture(NvnArgs *na_) {
+static void register_texture(Cpu *c, NvnArgs *na_) {
     NvnDescPool *d = HOST(NvnDescPool, A(0));
     int id = (int)A(1);
     if (id < 0 || id >= d->count) return;
     NvnTexEntry *e = &((NvnTexEntry *)d->entries)[id];
-    e->tex = HOST(NvnTexture, A(2));
+    NvnTexture *nt = HOST(NvnTexture, A(2));
+    {
+        // A slot given to a new texture while its old one is still alive (a finalized texture's slots are emptied,
+        // textures.c backend_texture_destroyed): the game never does this in normal play (0 of ~9000 registrations
+        // through boot, towns, Hub and quests), so it is the mark of its slot bitmap losing a bit (runtime/hle/
+        // texslots.c): whatever drew the old texture now draws the new one. Always logged (a few lines).
+        // (debug) MHGU_TEXREG_TRACE=2: every registration.
+        static int trace = -1;
+        static unsigned nreg, nlive;
+        if (trace < 0) trace = getenv("MHGU_TEXREG_TRACE") ? atoi(getenv("MHGU_TEXREG_TRACE")) : 0;
+        nreg++;
+        if (trace == 2)
+            LOG("[texreg] slot %d (pool %p) = %ux%u f%#x lv%u @%llx lr %08x\n", id, (void *)d, nt ? nt->width : 0,
+                nt ? nt->height : 0, nt ? nt->format : 0, nt ? nt->levels : 0, nt ? (unsigned long long)nt->addr : 0, c->r[14]);
+        NvnTexture *o = e->tex;
+        if (o && o != nt && ++nlive <= (trace ? 400u : 8u))
+            LOG("[texreg] slot %d given to a %ux%u f%#x lv%u texture while its %ux%u f%#x lv%u texture is still in use "
+                "(%u of %u registrations)\n", id, nt ? nt->width : 0, nt ? nt->height : 0, nt ? nt->format : 0,
+                nt ? nt->levels : 0, o->width, o->height, o->format, o->levels, nlive, nreg);
+    }
+    e->tex = nt;
     e->has_view = A(3) != 0;
     if (e->has_view) memcpy(&e->view, AP(3), sizeof e->view);
 }
-NVN(nvnTexturePoolRegisterTexture) { (void)c; register_texture(na_); }
-NVN(nvnTexturePoolRegisterImage) { (void)c; register_texture(na_); }
+// The texture registered at slot id of the guest texture pool, while it lives (finalized textures leave their slots
+// empty): NULL for none. (runtime/hle/texslots.c: slots the game's bitmap shows free while their texture lives)
+NvnTexture *nvn_texture_slot(uint32_t guest_pool, int id) {
+    NvnDescPool *d = HOST(NvnDescPool, guest_pool);
+    if (!d || id < 0 || id >= d->count) return NULL;
+    return ((NvnTexEntry *)d->entries)[id].tex;
+}
+NVN(nvnTexturePoolRegisterTexture) { register_texture(c, na_); }
+NVN(nvnTexturePoolRegisterImage) { register_texture(c, na_); }
 
 NVN(nvnSamplerPoolInitialize) {
     desc_pool_init(A(0), A(1), A(2), (int)A(3), sizeof(NvnSamplerDesc), g_sampler_pools);
@@ -624,7 +660,11 @@ NVN(nvnProgramSetShadersExt) { set_shaders(c, na_, 24); }  // NVNshaderDataExt {
 NVN(nvnWindowBuilderSetDevice) { G(uint64_t, A(0), 0) = A(1); }
 NVN(nvnWindowBuilderSetDefaults) { memset(AP(0) + 8, 0, 0x20); G(uint32_t, A(0), 0x20) = 1; }
 NVN(nvnWindowBuilderSetNativeWindow) { G(uint64_t, A(0), 8) = A(1); }
-NVN(nvnWindowBuilderSetTextures) { G(uint32_t, A(0), 0x10) = (uint32_t)A(1); G(uint64_t, A(0), 0x18) = A(2); }
+NVN(nvnWindowBuilderSetTextures) {
+    G(uint32_t, A(0), 0x10) = (uint32_t)A(1);
+    G(uint64_t, A(0), 0x18) = A(2);
+    forge_nvn_window_textures((uint32_t)A(2), (int)A(1));  // (forge_graphics_getSwapChainTextures)
+}
 NVN(nvnWindowBuilderSetPresentInterval) { G(uint32_t, A(0), 0x20) = (uint32_t)A(1); }
 NVN(nvnWindowBuilderSetNumActiveTextures) { G(uint32_t, A(0), 0x24) = (uint32_t)A(1); }
 NVN(nvnWindowBuilderGetDevice) { RET(G(uint64_t, A(0), 0)); }
@@ -673,10 +713,17 @@ NVN(nvnQueueAcquireTexture) {
     w->next = (w->next + 1) % (w->active ? w->active : 1);
     RET(0);
 }
+static void present_again(void *t) { backend_present(t); }
 NVN(nvnQueuePresentTexture) {
     NvnWindow *w = HOST(NvnWindow, A(1));
     int i = (int)A(2);
-    if (i >= 0 && i < w->num) backend_present(HOST(NvnTexture, w->textures[i]));
+    forge_nvn_present(c, (uint32_t)A(0), (uint32_t)A(1), i);  // (Forge plugins' forge_onNvnRender: they may draw into it)
+    if (i < 0 || i >= w->num) return;
+    NvnTexture *t = HOST(NvnTexture, w->textures[i]);
+    backend_present(t);
+    // Pause/Suspend: the game held here, the picture shown again (not given to the plugins again: they would draw
+    // into it once more each time)
+    pause_frame(c, present_again, t);
 }
 
 // ================================================================== small state objects

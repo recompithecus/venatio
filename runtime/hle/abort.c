@@ -5,8 +5,19 @@
 // SDK's own calls alike.
 #include <stdlib.h>
 
+#include "../forge.h"
 #include "../hle.h"
 #include "../kernel.h"
+
+int fs_log_open_writes(const char *tag);  // runtime/services/fs.c: files open for writing (logged), the count
+
+// The exit code of the game giving up (exitcode.h): a mod's code that called it, or inside a Forge mod's file call,
+// is the mod's; else the game's
+static int gave_up(const Cpu *c) {
+    int who = rt_blame_guest(c->r[14], EXIT_CRASH_GAME);
+    if (who == EXIT_CRASH_GAME && forge_abort_context()) who = EXIT_CRASH_FORGE;
+    return who;
+}
 
 static const char *guest_str(uint32_t addr, char *buf, size_t size) {  // a guest string ("-": none), cut at size
     if (!addr) return "-";
@@ -27,13 +38,22 @@ HLE_SDK("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExc
         guest_str(ARG(1), fn, sizeof fn), guest_str(ARG(2), file, sizeof file), (int)ARG(3));
     if (STK(0)) LOG("[abort] result %08x (%04u-%04u)\n", result, 2000 + (result & 0x1ff), (result >> 9) & 0x1fff);
     if (STK(2)) LOG("[abort] message: %s\n", guest_str(STK(2), fmt, sizeof fmt));
+    const char *forge = forge_abort_context();
+    if (forge) LOG("[abort] inside a Forge mod's file call: %s\n", forge);
     kernel_log_guest_stack("[abort] the game", c);
-    exit(1);
+    char plug[400];
+    if (forge_stack_plugins(c->r[13], plug, sizeof plug)) LOG("[abort] Forge plugins' code on the stack:%s\n", plug);
+    // A save's commit with a file still open for writing (2002-6457, nn::fs's WriteModeFileNotClosed) names no file:
+    // which ones are open, and who opened them (every abort: any file I/O left half done is worth knowing)
+    int nw = fs_log_open_writes("[abort] open for writing");
+    int nf = forge_log_open_files("[abort] a Forge plugin's open file");
+    if (STK(0) && result == 0x327202u && !nw && !nf) LOG("[abort] (no file is open for writing on the host side)\n");
+    rt_exit(gave_up(c));
 }
 
 HLE_SDK("abort", abort) {
     kernel_log_guest_stack("[abort] abort()", c);
-    exit(1);
+    rt_exit(gave_up(c));
 }
 
 // The game's fatal error (0xa3e16c(object, format, ...): vsnprintf into a 1 KB buffer at sp + 4, the object's error
@@ -50,5 +70,5 @@ HLE_SDK("exit", exit) {
             LD32(c->r[13] + 0x414));
     }
     kernel_log_guest_stack("[abort] the game", c);
-    exit((int)ARG(0));
+    rt_exit(ARG(0) ? gave_up(c) : EXIT_NORMAL);
 }

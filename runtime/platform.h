@@ -32,6 +32,13 @@ int plat_protect(uint64_t host_addr, uint64_t size, int prot);
 // tracking granularity. -1: no write tracking.
 // Is host addr in committed, readable memory? *end = where that region (committed or not) ends. (Debug scans.)
 bool plat_committed(uint64_t addr, uint64_t *end);int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
+// How plat_written_pages tracks, for the log ("GetWriteWatch", "userfaultfd async", ...), and how many write faults
+// its tracking has taken so far (0 where the OS counts them itself).
+const char *plat_write_watch_mode(void);
+uint64_t plat_write_watch_faults(void);
+// pread into guest memory: as pread, but safe where the tracking can't take the kernel's own writes into protected
+// pages (Linux / Android before 6.7: read through a host buffer). Reads until n, the end of the file or an error.
+int64_t plat_pread_guest(int fd, void *dst, uint64_t n, int64_t off);
 
 // ---- time
 uint64_t plat_now_ns(void);                // monotonic
@@ -42,6 +49,10 @@ void plat_init(void);
 bool plat_exe_path(char *buf, size_t size);
 unsigned long plat_process_id(void);
 bool plat_wait_process(unsigned long pid); // Restart child waits for old host to release saves and logs.
+// Takes an exclusive lock on path (the file made if missing) and keeps it until the process ends. false only when
+// another process holds it (exec.c: two games started from one folder must not both append to cache/programs.src);
+// true too when the lock can't be had for another reason (a read-only folder: the caches won't open for writing either).
+bool plat_lock_file(const char *path);
 // Started without a game folder: work in the executable's folder; log to log.txt there when there is no terminal
 // (plat_fatal_notice then tells the player about a fatal error).
 void plat_standalone(void);
@@ -55,8 +66,19 @@ int plat_count_files(const char *dir);
 // A folder the player named (UTF-8, as the settings file has it), created if missing, as a path the runtime's file
 // functions can open: Windows' narrow ones take the ANSI code page, so one it can't spell becomes its 8.3 short form.
 bool plat_use_folder(const char *utf8, char *buf, size_t size);
+// A path (or name) the runtime's file functions use - what readdir and the narrow Windows calls give, in the ANSI code
+// page there (GBK on a Chinese Windows) - as UTF-8, for what wants that instead: ImGui (its text, and its file opens,
+// which go through _wfopen), SDL's files, FFmpeg. Returns buf (the path as it is when it doesn't convert or fit);
+// elsewhere the path is UTF-8 already: copied.
+const char *plat_utf8_path(const char *path, char *buf, size_t size);
+// Whether path is a folder (dir) or a regular file (!dir) itself, not a symlink, junction or other link to one
+// (services/fs.c: save backups only ever delete what really is in the backup folder).
+bool plat_plain_entry(const char *path, bool dir);
 void plat_error_box(const char *msg);
 void plat_fatal_notice(void);
+// The window's X11 Display (SDL_PROP_WINDOW_X11_DISPLAY_POINTER), once it is made: a device unplugged while SDL
+// still asks X about it is not a reason to close the game (linux.c). Nothing to do elsewhere.
+void plat_x11_display(void *display);
 
 // ---- diagnostics
 const char *plat_symbol(uint64_t pc, uint64_t *offset);

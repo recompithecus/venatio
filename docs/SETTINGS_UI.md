@@ -4,7 +4,8 @@ Minus + Plus (Back/Select + Start) or F1 opens a single panel inside the game.
 Insert still opens Forge; with a controller alone, Mods > Open the Forge menu opens it over the panel, which waits
 under it (Cancel in the Forge window, or Minus + Plus, closes it and returns to the panel). Options, Save and Reset share one scrolling flow, in that order.
 Back appears only as a guide beneath the options. Discard is available only
-in the unsaved-changes confirmation when leaving the menu. Menu Options also contains Restart and Exit. The panel is attached on
+in the unsaved-changes confirmation when leaving the menu. Menu Options also contains Restart and Exit; pressing B
+on the title screen's Main Menu opens that Exit question, as closing the window does. The panel is attached on
 every opening; detach allows dragging, and Move menu works with the controller.
 
 Shoulder glyphs bracket the tab labels at the top. The tab header stays pinned
@@ -21,7 +22,9 @@ fully clear of the guide.
 L/R cycles seven tabs once per press and selects their first field. The tabs are
 Display, Graphics & Audio, Controls, Network, Misc, Mods and Menu Options. Misc
 contains the monster-HP multipliers (under a "Monster HP Scaling" title: a header row,
-skipped by navigation) and quest-specific overrides. D-pad or
+skipped by navigation; above them a line of two buttons, Original and Rebalanced, that set
+the four multipliers to 1 / 1 / 1 / 1 or 0.74 / 1 / 1.26 / 1.48: left/right move between
+the two, up/down treat the line as one row) and quest-specific overrides. D-pad or
 left stick moves between rows; left/right adjusts the selected value. Confirm
 opens the host-address text editor, or a dropdown on rows with choices (an arrow after
 their value): their choices in a small window of its own under the row (above it when
@@ -118,19 +121,24 @@ is the default. The new button is used for navigation, all settings confirmation
 and Back; guides follow the saved policy. Held buttons are suppressed during a
 policy change and must release before the new mapping accepts them. Returning
 from an overlay also waits for held face buttons to release before gameplay.
-Forge retains its existing mapping, as do the original game's menus and combat.
+Forge's menu (and the plugin settings in it) follows the same policy as the settings
+since #417's follow-up, so one button confirms in both. What plugins read themselves
+(`forge_input_*`) stays the game's own A and B: plugins use them as hotkeys too. For a
+plugin's own screen to confirm with the bottom button, use `FaceButtons = Label`.
 
 This is the testable host portion of contextual confirmation. In-game sPad fields
 +0x6B8C/+0x6B90 were confirmed at runtime as 0x2000/0x4000, but exchanging them did
 not establish a working title-screen B-confirm path. No guest-memory probe or
 unverified in-game remap is shipped. Original menu consumers and their prompts
 still require separate identification and validation before this option can
-cover the game itself.
+cover the game itself. Back-to-exit on the title screen is separate and does not
+use this policy: B on the Main Menu opens the Exit question through
+`runtime/hle/title_exit.c`, leaving the pad and gameplay menus untouched.
 
-## FSR settings
+## Upscaler settings
 
- Graphics & Audio exposes all six
-[Upscaler] fields: FSR, quality, sharpness, object motion, reactive mask and
+ Graphics & Audio exposes all seven
+[Upscaler] fields: FSR, method (FSR 3.1 / SGSR 2), quality, sharpness, object motion, reactive mask and
 animated surfaces. They persist without removing INI comments/aliases,
 participate in draft equality, dirty guards and section reset.
 Sharpness and reactive mask apply at Save (each FSR frame reads them, fsr.c run_fsr); the others are marked

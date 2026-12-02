@@ -36,6 +36,11 @@ MOV_LR_PC = 0xE1A0E00F
 PATCHES = {
     ('main', 0xdbcd34): (0xE3A00D1E, '{ extern uint32_t g_render_size[2]; c->r[0] = g_render_size[0]; }'),
     ('main', 0xdbcd38): (0xE3007438, '{ extern uint32_t g_render_size[2]; c->r[7] = g_render_size[1]; }'),
+    # The GPU memory pool render targets and textures share (game heap 6): `movt #0x3520` = 848 MB, sized for the
+    # Switch's resolutions; larger with a larger render size (runtime/config.c g_gpu_pool_size). 0x351e40: the heap
+    # table's entry, 0x351fa4: the pool's creation.
+    ('main', 0x351e40): (0xE3432520, '{ extern uint32_t g_gpu_pool_size; c->r[2] = g_gpu_pool_size; }'),
+    ('main', 0x351fa4): (0xE3433520, '{ extern uint32_t g_gpu_pool_size; c->r[3] = g_gpu_pool_size; }'),
     # 2D UI canvas size: mov r7, #1280 (0xdbcd48) / mov r7, #720 (0xdbcd54)
     ('main', 0xdbcd48): (0xE3A07C05, '{ extern uint32_t g_ui_size[2]; c->r[7] = g_ui_size[0]; }'),
     ('main', 0xdbcd54): (0xE3A07E2D, '{ extern uint32_t g_ui_size[2]; c->r[7] = g_ui_size[1]; }'),
@@ -66,6 +71,12 @@ PATCHES = {
     # and its reload `mov r0, #20` count in the frame step instead of updates
     ('main', 0x834d20): (0xE2477001, '{ extern uint32_t buffcycle_tick(void); c->r[7] -= buffcycle_tick(); }'),
     ('main', 0x834ef4): (0xE3A00014, '{ extern uint32_t buffcycle_reload(void); c->r[0] = buffcycle_reload(); }'),
+    # Free slots of a piece (f_2db66c: its slot count minus each decoration's size, `subne r8, r1, r0` at 0x2db770, a u8
+    # at the end): a decoration bigger than the space left (another hunter's armor modded for more slots, or a slot mod
+    # removed) gives -1 = 255, and the slot icons (f_750570, 0x750680) then draw 255 "empty" ones from a 3-entry array
+    # on the stack, crashing when the equipment is viewed. Clamped at 0 on the next instruction, `ldrh r1, [r4, #0xa]`,
+    # which every subtraction reaches
+    ('main', 0x2db778): (0xE1D410BA, '{ if ((int32_t)c->r[8] < 0) c->r[8] = 0; c->r[1] = LD16(c->r[4] + 0xau); }'),
     # UI text glyph snap (runtime/hle/textlayout.c): after a text's lines are aligned, each glyph's x is snapped to the
     # 1280x720 canvas, `vadd.f32 s0, s0, s24` (+0.5), `vrintm.f32 s0, s0` (floor), then +0.5 again; with a canvas unit
     # 1.5 px (1080p) the letters land half a pixel apart unevenly. x keeps its exact place instead (+0.5, as on average)
@@ -79,6 +90,13 @@ PATCHES = {
     # (`mov r6, r4` at the start, `ldrh r1, [sb]` where all its paths have met)
     ('main', 0x47ca38): (0xE1A06004, '{ extern void combowin_begin(uint32_t); c->r[6] = c->r[4]; combowin_begin(c->r[4]); }'),
     ('main', 0x47cc58): (0xE1D910B0, '{ extern void combowin_end(uint32_t); combowin_end(c->r[4]); c->r[1] = LD16(c->r[9]); }'),
+    # ... the press that opens the window is kept in 12 bits (`and r0, r1, r0, lsl #13`: bits 13..24 of +0x1444): the
+    # Game actions' virtual WeaponR bit (0x8000, runtime/hle/input_view.c) is kept as the real R-role bit instead
+    ('main', 0x47d574): (0xE0010680, '{ extern uint32_t input_view_window_press(uint32_t); c->r[0] = c->r[1] & (input_view_window_press(c->r[0]) << 13); }'),
+    # ... and the R-role hold timer (f_47e774, +0x144c: the HBG's quick aim) picks R's or ZR's bit by comparing the
+    # getter's mask with 0x40, then reads the held word (`ldrh r1, [r6]`, twice): it reads WeaponR there with the weapon out
+    ('main', 0x47e7c8): (0xE1D610B0, '{ extern uint32_t input_view_weapon_held(uint32_t, uint32_t); c->r[1] = input_view_weapon_held(c->r[4], LD16(c->r[6])); }'),
+    ('main', 0x47e814): (0xE1D610B0, '{ extern uint32_t input_view_weapon_held(uint32_t, uint32_t); c->r[1] = input_view_weapon_held(c->r[4], LD16(c->r[6])); }'),
     # Town NPC fade (uLobbyNpc, 0x8c2d9c): `vldr s8, [r2]` loads the squared distance within which the NPC fades in
     # (table at 0x8c2ef0: 2500^2, or 1800^2 with flag 0x40 of +0x186a); config.c npc_fade_dist2 scales it ([Graphics]
     # DrawDistance)
@@ -89,6 +107,35 @@ PATCHES = {
     # Quest photo request (sScreenShot, 0xa6f97c: `mov r1, #1` before the store to +0x2c that asks for the capture): the
     # renderer doesn't skip draws for building shaders while the one-off capture is drawn (exec.c, PHOTO_FRAMES)
     ('main', 0xa6f9ac): (0xE3A01001, '{ extern void backend_photo_requested(void); backend_photo_requested(); c->r[1] = 1; }'),
+    # Cut-in views at high frame rates (runtime/hle/stageview.c): the common script's camera helper 0x5d6df0 pushes
+    # its view once more every update the script still asks for it, and pops it once; with the view already up (state
+    # 10, s16 at r5) it now skips the push (`ldr r0, [r4, #0x18]`, the push's first instruction) for its end
+    ('main', 0x5d6e74): (0xE5940018, '{ extern int stageview_skip_push(uint32_t); if (stageview_skip_push(c->r[5])) '
+                         'goto L_5d6fc4; c->r[0] = LD32(c->r[4] + 0x18u); }'),
+    # Monster turns (runtime/hle/emturn.c): Duramboros' turn at the end of 7:32 divides by the frame step instead of
+    # multiplying (`vdiv.f32 s0, s6, s0`, s0 = (C2 / speed) * s2, s2 = step / 2, r4 = the monster)
+    ('main', 0x10dc744): (0xEE830A00, '{ extern float emturn_div(uint32_t, float, float, float); '
+                          'c->v.f[0] = emturn_div(c->r[4], c->v.f[6], c->v.f[0], c->v.f[2]); }'),
+    # Carry run (runtime/hle/plcarry.c): the push of `vmov.f32 s6, #2.5` units per update along the hunter's facing
+    # (r4 = the player) is scaled by the frame step; 0x49430c the Moofy's run, 0x490380 its twin (motion 0x138f)
+    ('main', 0x49430c): (0xEEB03A04, '{ extern float plcarry_push(uint32_t); c->v.f[6] = plcarry_push(c->r[4]); }'),
+    ('main', 0x490380): (0xEEB03A04, '{ extern float plcarry_push(uint32_t); c->v.f[6] = plcarry_push(c->r[4]); }'),
+    # Ballista aim (runtime/hle/ballista.c): mode 2 of the aim turn 0x4a1738 adds the stick's pitch step to the aim
+    # once per update with no frame step (`vadd.f32 s0, s2, s0`, s2 = the aim, r4 = the player)
+    ('main', 0x4a1894): (0xEE310A00, '{ extern float ballista_aim_add(uint32_t, float, float); '
+                         'c->v.f[0] = ballista_aim_add(c->r[4], c->v.f[2], c->v.f[0]); }'),
+    # Another hunter's equipment this game can't use, as a mod's new weapon type (runtime/hle/equipcheck.c): f_46e964
+    # swaps a piece failing its check for an empty one of its kind and calls itself again; an empty one that fails as
+    # well recursed forever (a crash when that hunter joins). The swap's `add r6, sp, #4`: an empty weapon that fails
+    # becomes a Great Sword and is put on, anything else that's already empty is left off
+    ('main', 0x46e998): (0xE28D6004, '{ extern int equipcheck_swap(Cpu *); int k = equipcheck_swap(c); '
+                         'if (k == 1) goto L_46ea80; if (k == 2) goto L_46e9ec; c->r[6] = c->r[13] + 0x4u; }'),
+    # ... and f_475a68 makes no quest object for a weapon class without an entry in its table (class 5), so the quest
+    # crashed on load: `ldrb r0, [r8, #0x4d4]`, that hunter is a Great Sword user instead
+    ('main', 0x475afc): (0xE5D804D4, '{ extern uint32_t equipcheck_class(uint32_t); c->r[0] = equipcheck_class(c->r[8]); }'),
+    # ... and the Hub's player list (cUIOPlayerInfoPanel) takes such a hunter's class from the record, now the Great
+    # Sword's: `ldrb r0, [sb, #0x4d4]` gives the class they really have, so their weapon icon is a red X
+    ('main', 0x80dfb8): (0xE5D904D4, '{ extern uint32_t equipcheck_panel_class(uint32_t); c->r[0] = equipcheck_panel_class(c->r[9]); }'),
 }
 
 # Monster jump physics (runtime/hle/emjump.c): the stores of `pos += vel; vel += acc; acc.y += -0.2`, done once per
@@ -110,6 +157,9 @@ for _a, _kind, _axis, _jerk in EMJUMP:
     _reg = 1 if _a == 0x1122bc8 else 0  # vstr s2 there, s0 elsewhere
     _word = 0xED800A00 | (_reg << 12) | (_off // 4)
     PATCHES[('main', _a)] = (_word, f'{{ extern void emjump_{_kind}(Cpu *, int, float); emjump_{_kind}(c, {_axis}, {float(_jerk)}f); }}')
+# Uroktor's leap out of the ground (emjump.c emjump_launch): the store of the launch speed before its one-update move
+# (`vstr s0, [r0, #0x14]`), so that move lifts it as far as at 30 fps and the landing check doesn't end the leap at once
+PATCHES[('main', 0x1308838)] = (0xED800A05, '{ extern void emjump_launch(Cpu *); emjump_launch(c); }')
 
 
 class Module:

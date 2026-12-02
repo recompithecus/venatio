@@ -8,6 +8,7 @@
 
 #include "hle.h"
 #include "kernel.h"
+#include "pause.h"
 
 // ------------------------------------------------------------------ results
 #define R_OK_ 0
@@ -76,7 +77,7 @@ void kernel_signal(KObject *o) {
 
 // ------------------------------------------------------------------ time
 uint64_t rt_ticks(void) {  // 19.2 MHz system tick
-    uint64_t ns = plat_now_ns();  // (ns * 12 / 625 without a 128-bit division: called all the time)
+    uint64_t ns = pause_clock_ns();  // (stopped while paused: runtime/pause.h. ns * 12 / 625 without a 128-bit division: called all the time)
     return ns / 625 * 12 + ns % 625 * 12 / 625;
 }
 
@@ -303,7 +304,10 @@ static uint32_t block_current(int64_t timeout_ns) {
     while (t->wait_kind != WAIT_NONE) {
         if (g_rt_unwind) { t->wait_kind = WAIT_NONE; t->wait_result = R_CANCELLED; break; }
         if (t->cancel) { t->cancel = false; t->wait_kind = WAIT_NONE; t->wait_result = R_CANCELLED; break; }
-        if (!kwait(timeout_ns, &ts)) { t->wait_kind = WAIT_NONE; t->wait_result = R_TIMEOUT; break; }
+        // A wake that lands as the deadline passes can still report a timeout: if a waker already ended the wait (a
+        // signalled condvar handing over its mutex, a mutex handoff), keep its result. Reporting a timeout there made
+        // nn::os re-take a mutex the thread had just been given: it waited on its own handle forever (hub hangs).
+        if (!kwait(timeout_ns, &ts) && t->wait_kind != WAIT_NONE) { t->wait_kind = WAIT_NONE; t->wait_result = R_TIMEOUT; break; }
     }
     waitlist_remove(t);
     return t->wait_result;
@@ -532,6 +536,24 @@ int kernel_stack_callers(uint32_t sp, char *line, size_t size) {
     return k;
 }
 
+// The same, but only the game's own code (main), further up: below an IPC call the SDK's frames take the room
+// (fs.c, which game function opened a file)
+int kernel_game_callers(uint32_t sp, char *line, size_t size) {
+    int n = 0, k = 0;
+    line[0] = 0;
+    for (uint32_t a = sp; a < sp + 0x1000 && k < 8 && n < (int)size - 12; a += 4) {
+        if (!kernel_mapped(a, 4)) break;
+        uint32_t v = LD32(a);
+        if (v < MAIN_BASE + 4 || v >= SDK_BASE || (v & 3)) continue;
+        uint32_t ins = LD32(v - 4);
+        if ((ins & 0x0F000000u) != 0x0B000000u && (ins & 0xFE000000u) != 0xFA000000u && (ins & 0x0FFFFFF0u) != 0x012FFF30u)
+            continue;
+        n += snprintf(line + n, size - n, " %x", v);
+        k++;
+    }
+    return k;
+}
+
 // Where the game is: its last return address (with the symbol it is in, when known) and its callers
 void kernel_log_guest_stack(const char *tag, const Cpu *c) {
     char line[400];
@@ -594,7 +616,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint32_t pc) {
         r[0] = R_OK_;
         r[1] = 0;
         break;
-    case 0x07: kernel_log_guest_stack("ExitProcess (the game quit)", c); exit(0);
+    case 0x07: kernel_log_guest_stack("ExitProcess (the game quit)", c); rt_exit(EXIT_NORMAL);
     case 0x08: {  // CreateThread(prio r0, entry r1, arg r2, stack_top r3, core r4) -> r1 handle
         KThread *t = thread_new(r[1], r[2], r[3], (int)r[0], (int)r[4]);
         t->handle = kernel_new_handle(&t->obj);
@@ -732,6 +754,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint32_t pc) {
     }
     case 0x26:  // Break(reason, info, size)
         if (r[0] & 0x80000000u) { LOG("[kernel] Break notification %x\n", r[0]); r[0] = R_OK_; break; }
+        rt_blame(rt_blame_guest(pc, EXIT_CRASH_GAME));  // (the code that gave up: the game, or a mod's)
         FATAL("svcBreak(reason=%x, info=%x, size=%x) at %x\n", r[0], r[1], r[2], pc);
     case 0x27: debug_string(r[0], r[1]); r[0] = R_OK_; break;
     case 0x29: {  // GetInfo(id1 lo r0, id0 r1, handle r2, id1 hi r3) -> r1:r2
@@ -768,33 +791,43 @@ static void svc_impl(Cpu *c, uint32_t imm, uint32_t pc) {
     }
 }
 
-// MHGU_DUMP_THREADS=<seconds>: then (and every 10 s after) every guest thread's state: what it waits for and its
-// last return address (the lr of its most recent call), to find out what a stalled game waits on.
+// Every guest thread's state: what it waits for and its last return address (the lr of its most recent call), to
+// find out what a stalled game waits on. all_callers: the game's calls from the stack for running threads too (a
+// thread stuck inside one of our HLE calls shows as running, its lr in the function that called it).
+// MHGU_DUMP_THREADS=<seconds> logs one then and every 10 s after; closing the window logs one (ui.c), so a player's
+// log of a game that hung holds it. The kernel lock is waited for 1 s at most: a dump never hangs the close.
+void kernel_dump_threads(const char *why, bool all_callers) {
+    static const char *const kinds[] = {"running", "mutex", "condvar", "arbiter"};
+    bool locked = false;
+    for (uint64_t end = plat_now_ns() + 1000000000ull; !(locked = !pthread_mutex_trylock(&g_klock)) && plat_now_ns() < end;)
+        plat_sleep_until_ns(plat_now_ns() + 5000000ull);
+    if (!locked) { LOG("[threads] ---- no dump (%s): the kernel lock stayed held for 1 s\n", why); return; }
+    LOG("[threads] ---- dump (%s)\n", why);
+    for (KThread *t = g_threads; t; t = t->anext) {
+        if (!t->started || t->finished) continue;
+        uint32_t off = 0;
+        const char *s = loader_symbol_at(t->cpu.r[14], &off);
+        LOG("[threads] id %llu handle %x entry %x prio %d %s%s addr %x lr %x (%s+%x) sp %x\n", (unsigned long long)t->id,
+            t->handle, t->entry, t->prio, kinds[t->wait_kind & 3], t->in_sync_wait ? " (WaitSynchronization)" : "",
+            t->wait_addr, t->cpu.r[14], s ? s : "?", off, t->cpu.r[13]);
+        if (t->wait_kind == WAIT_MUTEX && t->wait_addr) LOG("[threads]     mutex word %x\n", LD32(t->wait_addr));
+        if (t->in_sync_wait)
+            for (uint32_t i = 0; i < t->sync_count && i < 8; i++) LOG("[threads]     handle %x\n", LD32(t->sync_handles + 4 * i));
+        if (all_callers || t->wait_kind != WAIT_NONE || t->in_sync_wait) {
+            char line[400];
+            kernel_stack_callers(t->cpu.r[13], line, sizeof line);
+            LOG("[threads]     callers:%s\n", line);
+        }
+    }
+    pthread_mutex_unlock(&g_klock);
+}
+
 static void *dump_threads(void *arg) {
     int secs = (int)(intptr_t)arg;
     for (;;) {
         plat_sleep_until_ns(plat_now_ns() + (uint64_t)secs * 1000000000ull);
         secs = 10;
-        static const char *const kinds[] = {"running", "mutex", "condvar", "arbiter"};
-        pthread_mutex_lock(&g_klock);
-        LOG("[threads] ---- dump\n");
-        for (KThread *t = g_threads; t; t = t->anext) {
-            if (!t->started || t->finished) continue;
-            uint32_t off = 0;
-            const char *s = loader_symbol_at(t->cpu.r[14], &off);
-            LOG("[threads] id %llu handle %x entry %x prio %d %s%s addr %x lr %x (%s+%x) sp %x\n", (unsigned long long)t->id,
-                t->handle, t->entry, t->prio, kinds[t->wait_kind & 3], t->in_sync_wait ? " (WaitSynchronization)" : "",
-                t->wait_addr, t->cpu.r[14], s ? s : "?", off, t->cpu.r[13]);
-            if (t->wait_kind == WAIT_MUTEX && t->wait_addr) LOG("[threads]     mutex word %x\n", LD32(t->wait_addr));
-            if (t->in_sync_wait)
-                for (uint32_t i = 0; i < t->sync_count && i < 8; i++) LOG("[threads]     handle %x\n", LD32(t->sync_handles + 4 * i));
-            if (t->wait_kind != WAIT_NONE || t->in_sync_wait) {
-                char line[400];
-                kernel_stack_callers(t->cpu.r[13], line, sizeof line);
-                LOG("[threads]     callers:%s\n", line);
-            }
-        }
-        pthread_mutex_unlock(&g_klock);
+        kernel_dump_threads("MHGU_DUMP_THREADS", false);
     }
     return NULL;
 }
